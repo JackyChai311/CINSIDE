@@ -29,6 +29,15 @@ contextBridge.exposeInMainWorld("electronAPI", {
     }
   })(),
 
+  // 主进程实际监听的后端端口（mini 独立入口为 8002/8003）。
+  backendPort: (() => {
+    try {
+      return String(ipcRenderer.sendSync("get-backend-port") || "");
+    } catch (_) {
+      return "";
+    }
+  })(),
+
   // === 自动更新 ===
   updateCheckNow: () => ipcRenderer.invoke("update-check-now"),
   updateDownloadUpdate: () => ipcRenderer.invoke("update-download"),
@@ -110,6 +119,14 @@ contextBridge.exposeInMainWorld("electronAPI", {
   viewSetBindInputMode: (side, enabled) => ipcRenderer.invoke("view-set-bind-input-mode", side, enabled),
   // LOOP 常驻右键绑定：选好 LOOP 列后开启，右键输入框即可绑定该列（无需进入绑定模式）
   viewSetLoopBindArmed: (side, enabled, loopCol) => ipcRenderer.invoke("view-set-loop-bind-armed", side, enabled, loopCol),
+  // CINSIDEmini：开启后网页侧常驻右键菜单，直接对任意元素选择「点击 / 输入 / 选中」
+  viewSetMiniMode: (side, enabled) => ipcRenderer.invoke("view-set-mini-mode", side, enabled),
+  // 主进程 second-instance 检测到重复点击快捷方式时通知渲染进程切换 mini 模式
+  onForceMini: (callback) => {
+    const handler = (_e, enabled) => callback(!!enabled);
+    ipcRenderer.on("cinside-force-mini", handler);
+    return () => ipcRenderer.removeListener("cinside-force-mini", handler);
+  },
   // 框选模式（日格子多选）：true=拖拽框选，false=单点选择
   viewSetMarqueeMode: (side, enabled) => ipcRenderer.invoke("view-set-marquee-mode", side, enabled),
   // 回传 Excel 列列表到 picker 脚本（右键菜单响应）
@@ -267,15 +284,24 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return () => ipcRenderer.removeListener("popup-closed", handler);
   },
 
-  // === 外挂插件：屏幕边缘悬浮条 ===
+  // === CINSIDEmini：屏幕边缘悬浮小应用 ===
   dockToggle: () => ipcRenderer.invoke("dock-toggle"),
   dockIsOpen: () => ipcRenderer.invoke("dock-is-open"),
-  pluginApi: (path, method, body) => ipcRenderer.invoke("plugin-api", { path, method, body }),
+  // 原版结果区读取 mini 步骤执行状态（兼容 dev/prod 与独立 mini 数据目录）
+  miniStepsSnapshot: () => ipcRenderer.invoke("mini-steps-snapshot"),
   onDockState: (callback) => {
     const handler = (_e, data) => callback(data);
     ipcRenderer.on("dock-state", handler);
     return () => ipcRenderer.removeListener("dock-state", handler);
   },
+  // mini 导入的 LOOP 卡片：主程序写入自己的 localStorage 后 ack，主进程才移除待同步记录
+  onMiniSkillImported: (callback) => {
+    const handler = (_e, template) => callback(template);
+    ipcRenderer.on("cinside-mini-skill-imported", handler);
+    return () => ipcRenderer.removeListener("cinside-mini-skill-imported", handler);
+  },
+  miniSkillPending: () => ipcRenderer.invoke("mini-skill-pending"),
+  miniSkillAck: (ids) => ipcRenderer.invoke("mini-skill-ack", ids),
 
   // === 兼容旧 API（向后兼容） ===
   loadBrowserViewUrl: (url) => ipcRenderer.invoke("view-load", "right", url),

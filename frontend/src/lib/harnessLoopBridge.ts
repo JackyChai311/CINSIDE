@@ -182,7 +182,8 @@ export function buildTemplateFromHarnessSteps(
         workflow: "entry",
         docExtract: true,
         docSource: "web",
-        docUrl: s.doc_url || undefined,
+        // 不存 doc_url：教学样本的 URL 属于第一个人，批量时按 selector 逐人重新读当前页 URL。
+        // 存了旧 URL 会在元素读取失败时兜底提取别人的文件（executeMark 已拒绝这种兜底）。
       });
       return;
     }

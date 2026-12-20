@@ -1,26 +1,345 @@
 "use strict";
 
-const { app, BrowserWindow, BrowserView, ipcMain, shell, Tray, Menu, nativeImage, session, powerSaveBlocker } = require("electron");
+const { app, BrowserWindow, BrowserView, ipcMain, shell, Tray, Menu, MenuItem, nativeImage, session, powerSaveBlocker, screen } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const { spawn, execFile } = require("child_process");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { autoUpdater } = require("electron-updater");
 
-// === 开发版与正式版并存 ===
-// dev（未打包，!app.isPackaged）使用独立端口与用户数据目录，避免与已安装正式版冲突：
-// 单实例锁、后端端口(8000)、CDP(9222)、受控 Chrome(9223)。prod 全部保持原样。
+// === CINSIDEmini 独立入口标记（必须在 userData / 单实例锁之前确定）===
+// 三种启动方式：--cinside-mini、CINSIDE_MINI=1、打包版 resources/mini.flag。
+function detectMiniFlag() {
+  if (!app.isPackaged) return false;
+  const candidates = [
+    path.join(process.resourcesPath || "", "mini.flag"),
+    path.join(__dirname, "mini.flag"),
+    path.join(__dirname, "..", "electron", "mini.flag"),
+    path.join(__dirname, "..", "mini.flag"),
+  ];
+  return candidates.some((p) => { try { return fs.existsSync(p); } catch (_) { return false; } });
+}
+let forceMini = process.argv.includes("--cinside-mini") || process.env.CINSIDE_MINI === "1" || detectMiniFlag();
+
+// === 开发版 / 正式版 / mini 三入口并存 ===
+// 每种形态必须有独立 userData（决定单实例锁）和端口。否则主程序已在托盘运行时，
+// 双击 mini 会拿到主程序的单实例锁，只唤起大窗口，mini 自己的 dock 永远不出现。
 const isDev = !app.isPackaged;
-if (isDev) {
+if (forceMini) {
+  app.setPath("userData", path.join(
+    app.getPath("appData"),
+    isDev ? "CINSIDE-mini-dev" : "CINSIDEmini"
+  ));
+} else if (isDev) {
   // 独立 userData → 单实例锁与正式版分离；dev 的日志/屏蔽规则也不写入正式版目录。
-  // 必须在 requestSingleInstanceLock() 之前设置。
   app.setPath("userData", path.join(app.getPath("appData"), "CINSIDE-dev"));
 }
-const BACKEND_PORT = isDev ? 8001 : 8000;
-const CDP_PORT = isDev ? "9223" : "9222";
-const PLUGIN_CHROME_PORT = isDev ? "9224" : "9223";
+const BACKEND_PORT = Number(process.env.CINSIDE_BACKEND_PORT || (forceMini ? (isDev ? 8002 : 8003) : (isDev ? 8001 : 8000)));
+const CDP_PORT = String(process.env.CINSIDE_CDP_PORT || (forceMini ? (isDev ? "9233" : "9231") : (isDev ? "9223" : "9222")));
+const PLUGIN_CHROME_PORT = String(process.env.CINSIDE_PLUGIN_CDP_PORT || (forceMini ? (isDev ? "9234" : "9232") : (isDev ? "9224" : "9223")));
+
+// mini 与主程序使用不同 userData，localStorage 不互通。
+// 用应用数据目录下的共享收件箱传递“从 mini 导入的 LOOP 卡片”。
+const SHARED_APP_DATA_DIR = path.join(app.getPath("appData"), isDev ? "CINSIDE-dev-shared" : "CINSIDE-shared");
+const SKILL_INBOX_FILE = path.join(SHARED_APP_DATA_DIR, "mini-skill-inbox.json");
+// mini 与主程序共享的轻量数据：账号密码、网页收藏（按 localStorage key 存）
+const MINI_SYNC_FILE = path.join(SHARED_APP_DATA_DIR, "mini-shared-data.json");
+
+function readSharedData() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(MINI_SYNC_FILE, "utf8"));
+    return (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+  } catch (_) { return {}; }
+}
+
+// 记录 mini 的删除操作：{ credIds: [], favUrls: [] }，避免主程序下次启动合并时复活
+function readSyncTombstones() {
+  const d = readSharedData();
+  const t = d.__tombstones;
+  return (t && typeof t === "object") ? t : {};
+}
+
+function writeSharedData(obj) {
+  try {
+    fs.mkdirSync(path.dirname(MINI_SYNC_FILE), { recursive: true });
+    const tmp = MINI_SYNC_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(obj || {}, null, 2), "utf8");
+    fs.renameSync(tmp, MINI_SYNC_FILE);
+    return true;
+  } catch (e) {
+    debugLog(`[mini-sync] write failed: ${e && e.message}`);
+    return false;
+  }
+}
+
+function readSkillInbox() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SKILL_INBOX_FILE, "utf8"));
+    return Array.isArray(raw) ? raw : [];
+  } catch (_) { return []; }
+}
+
+function writeSkillInbox(items) {
+  try {
+    fs.mkdirSync(path.dirname(SKILL_INBOX_FILE), { recursive: true });
+    const tmp = SKILL_INBOX_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(items.slice(-100), null, 2), "utf8");
+    fs.renameSync(tmp, SKILL_INBOX_FILE);
+    return true;
+  } catch (e) {
+    debugLog(`[mini-skill] inbox write failed: ${e && e.message}`);
+    return false;
+  }
+}
+
+function normalizeImportedTemplate(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("卡片内容为空或格式不正确");
+  }
+  const now = Date.now();
+  const tpl = {
+    ...data,
+    id: `tpl_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    name: String(data.name || "未命名卡片").slice(0, 100),
+    createdAt: now,
+    updatedAt: now,
+    mode: data.mode || "loop",
+    dataSourceMarks: Array.isArray(data.dataSourceMarks) ? data.dataSourceMarks : [],
+    reviewMarks: Array.isArray(data.reviewMarks) ? data.reviewMarks : [],
+    entryMarks: Array.isArray(data.entryMarks) ? data.entryMarks : [],
+  };
+  if (!tpl.dataSourceMarks.length && !tpl.reviewMarks.length && !tpl.entryMarks.length
+      && !tpl.flowGraph && !tpl.mappings && !tpl.customTextEntries) {
+    throw new Error("分享内容不是有效的 LOOP 卡片");
+  }
+  return tpl;
+}
+
+function decodeOfflineSkillCode(code) {
+  const b64 = code.slice("CSL1:".length).replace(/\s+/g, "");
+  if (!b64 || b64.length > 20 * 1024 * 1024) throw new Error("离线密钥为空或过长");
+  const raw = zlib.gunzipSync(Buffer.from(b64, "base64"));
+  return normalizeImportedTemplate(JSON.parse(raw.toString("utf8")));
+}
+
+async function fetchOnlineSkillCode(code) {
+  const resp = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/config/share/fetch?code=${encodeURIComponent(code)}`, {
+    headers: { "X-CINSIDE-Token": API_TOKEN },
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.ok === false || !data.template) {
+    throw new Error(data.error || "获取在线分享卡片失败");
+  }
+  return normalizeImportedTemplate(data.template);
+}
+
+async function injectSkillIntoRunningMain(template) {
+  // 兼容尚未包含 mini-skill IPC 的旧版主程序：通过它自己的 CDP 端口，
+  // 在主界面 localStorage 中按 id 幂等写入 cinside_skills。
+  const ports = [...new Set([
+    process.env.CINSIDE_MAIN_CDP_PORT,
+    isDev ? "9223" : "9222",
+    "9222", "9223",
+  ].filter(Boolean).map(String))];
+  let targets = null;
+  for (const port of ports) {
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(900) });
+      if (!resp.ok) continue;
+      const list = await resp.json();
+      const found = (Array.isArray(list) ? list : []).find((t) => {
+        if (t.type !== "page" || !t.webSocketDebuggerUrl) return false;
+        const url = String(t.url || "");
+        if (/[?&]mini=1/.test(url) || /detach=/.test(url)) return false;
+        return url.includes("dist/index.html") || url.includes("localhost:5173") || url.includes("127.0.0.1:5173");
+      });
+      if (found) { targets = found; break; }
+    } catch (_) {}
+  }
+  if (!targets) return false;
+
+  const expression = `(function(){
+    try {
+      var tpl = ${JSON.stringify(template)};
+      var key = 'cinside_skills';
+      var skills = JSON.parse(localStorage.getItem(key) || '[]');
+      if (!Array.isArray(skills)) skills = [];
+      var idx = skills.findIndex(function(s){ return s && String(s.id) === String(tpl.id); });
+      if (idx >= 0) skills[idx] = Object.assign({}, skills[idx], tpl, { updatedAt: Date.now() });
+      else skills.unshift(Object.assign({}, tpl, { updatedAt: Date.now() }));
+      localStorage.setItem(key, JSON.stringify(skills));
+      try { window.dispatchEvent(new CustomEvent('cinside-mini-skills-changed')); } catch (_) {}
+      return { ok: true, count: skills.length };
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  })()`;
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    let ws;
+    const done = (v) => { if (settled) return; settled = true; try { if (ws) ws.close(); } catch (_) {} resolve(v); };
+    const timer = setTimeout(() => done(false), 5000);
+    try {
+      ws = new WebSocket(targets.webSocketDebuggerUrl);
+      ws.addEventListener("error", () => { clearTimeout(timer); done(false); });
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
+      });
+      ws.addEventListener("message", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.id !== 1) return;
+          clearTimeout(timer);
+          const value = msg.result && msg.result.result && msg.result.result.value;
+          done(!!(value && value.ok));
+        } catch (_) { clearTimeout(timer); done(false); }
+      });
+    } catch (_) { clearTimeout(timer); done(false); }
+  });
+}
+
+// ---- 账号 / 收藏等 localStorage 数据的跨进程同步 ----
+const SYNC_KEYS = new Set([
+  "cinside_credentials",
+  "cinside-favorite-sites-left",
+  "cinside-favorite-sites-right",
+]);
+
+function syncExpressionGet(keys) {
+  return `(function(){var o={};${keys.map(k => `try{o[${JSON.stringify(k)}]=localStorage.getItem(${JSON.stringify(k)});}catch(e){}`).join("")}return o;})()`;
+}
+
+async function readMainLocalData(keys) {
+  const ports = [...new Set([process.env.CINSIDE_MAIN_CDP_PORT, isDev ? "9223" : "9222", "9222", "9223"].filter(Boolean).map(String))];
+  let target = null;
+  for (const port of ports) {
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(700) });
+      if (!resp.ok) continue;
+      const list = await resp.json();
+      target = (Array.isArray(list) ? list : []).find((t) => {
+        if (t.type !== "page" || !t.webSocketDebuggerUrl) return false;
+        const u = String(t.url || "");
+        if (/[?&]mini=1/.test(u) || /detach=/.test(u)) return false;
+        return u.includes("dist/index.html") || u.includes("localhost:5173") || u.includes("127.0.0.1:5173");
+      });
+      if (target) break;
+    } catch (_) {}
+  }
+  if (!target) return null;
+  return await new Promise((resolve) => {
+    let settled = false; let ws;
+    const done = (v) => { if (settled) return; settled = true; try { if (ws) ws.close(); } catch (_) {} resolve(v); };
+    const timer = setTimeout(() => done(null), 4000);
+    try {
+      ws = new WebSocket(target.webSocketDebuggerUrl);
+      ws.addEventListener("error", () => { clearTimeout(timer); done(null); });
+      ws.addEventListener("open", () => ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: syncExpressionGet(keys), returnByValue: true } })));
+      ws.addEventListener("message", (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.id !== 1) return;
+          clearTimeout(timer);
+          done((msg.result && msg.result.result && msg.result.result.value) || null);
+        } catch (_) { clearTimeout(timer); done(null); }
+      });
+    } catch (_) { clearTimeout(timer); done(null); }
+  });
+}
+
+// 主程序启动时把 mini 写入共享文件的数据合并进 localStorage（按 id/url 合并，避免互相覆盖）
+function flushSharedDataToMain() {
+  if (forceMini || !mainWindow || mainWindow.isDestroyed()) return;
+  const shared = readSharedData();
+  const keys = Object.keys(shared).filter((k) => SYNC_KEYS.has(k));
+  if (!keys.length) return;
+  const tombstones = readSyncTombstones();
+  const mergeExpr = `(function(){
+    try {
+      var incoming = ${JSON.stringify(Object.fromEntries(keys.map(k => [k, shared[k]])))};
+      var tombstones = ${JSON.stringify(tombstones)};
+      function parse(v, fallback){ try { return JSON.parse(v); } catch(e){ return fallback; } }
+      Object.keys(incoming).forEach(function(k){
+        var raw = incoming[k];
+        if (raw == null) return;
+        if (k === 'cinside_credentials') {
+          var cur = parse(localStorage.getItem(k) || '{}', {});
+          var inc = parse(raw, {});
+          if (cur && typeof cur === 'object') {
+            (tombstones.credIds || []).forEach(function(id){ delete cur[id]; });
+            if (inc && typeof inc === 'object') Object.keys(inc).forEach(function(id){ cur[id] = inc[id]; });
+            localStorage.setItem(k, JSON.stringify(cur));
+          }
+        } else if (k.indexOf('cinside-favorite-sites') === 0) {
+          var list = parse(localStorage.getItem(k) || '[]', []);
+          var add = parse(raw, []);
+          if (Array.isArray(list)) {
+            var dead = {}; (tombstones.favUrls || []).forEach(function(u){ dead[u] = true; });
+            list = list.filter(function(s){ return !(s && s.url && dead[s.url]); });
+            var seen = {}; list.forEach(function(s){ if (s && s.url) seen[s.url] = true; });
+            if (Array.isArray(add)) add.forEach(function(s){ if (s && s.url && !seen[s.url]) { list.push(s); seen[s.url] = true; } });
+            localStorage.setItem(k, JSON.stringify(list));
+          }
+        }
+      });
+      try { window.dispatchEvent(new CustomEvent('cinside-mini-data-changed',{detail:{keys:Object.keys(incoming)}})); } catch(e){}
+      return true;
+    } catch(e) { return false; }
+  })()`;
+  try {
+    mainWindow.webContents.executeJavaScript(mergeExpr).catch(() => {});
+  } catch (_) {}
+}
+
+function deliverSkillToMain(template) {
+  // forceMini 进程里的 mainWindow 只是隐藏的 mini 主界面，使用独立 userData，
+  // 不能把它误当成正在运行的 CINSIDE 主程序。
+  if (forceMini || !mainWindow || mainWindow.isDestroyed()) return false;
+  const wc = mainWindow.webContents;
+  if (!wc || wc.isDestroyed() || wc.getURL().includes("loading")) return false;
+  wc.send("cinside-mini-skill-imported", template);
+  return true;
+}
+
+function flushSkillInboxToMain() {
+  if (forceMini) return;
+  const items = readSkillInbox();
+  if (!items.length) return;
+  items.forEach((tpl) => {
+    try { deliverSkillToMain(tpl); } catch (_) {}
+  });
+}
+
+async function flushPendingSkillsFromMini() {
+  const items = readSkillInbox();
+  if (!items.length) return;
+  for (const tpl of items) {
+    const delivered = deliverSkillToMain(tpl);
+    if (!delivered) {
+      const injected = await injectSkillIntoRunningMain(tpl).catch(() => false);
+      if (injected) writeSkillInbox(readSkillInbox().filter((x) => x && x.id !== tpl.id));
+    }
+  }
+}
+
+let skillInboxWatchTimer = null;
+function startSkillInboxWatcher() {
+  if (forceMini) return;
+  try {
+    fs.mkdirSync(SHARED_APP_DATA_DIR, { recursive: true });
+    // 跨进程没有直接 IPC：mini 写共享收件箱后，主程序通过目录 watcher 即时接收。
+    fs.watch(SHARED_APP_DATA_DIR, (_event, filename) => {
+      if (filename && String(filename) !== path.basename(SKILL_INBOX_FILE) && !String(filename).startsWith("mini-skill-inbox.json")) return;
+      if (skillInboxWatchTimer) clearTimeout(skillInboxWatchTimer);
+      skillInboxWatchTimer = setTimeout(flushSkillInboxToMain, 160);
+    });
+  } catch (e) {
+    debugLog(`[mini-skill] inbox watcher failed: ${e && e.message}`);
+  }
+}
 
 // === 进程间接口令牌 ===
 // 为什么需要：渲染进程里的 BrowserView 用 webSecurity:false 加载第三方学校网站，
@@ -102,6 +421,7 @@ app.setAppUserModelId("com.cinside.app");
 let mainWindow = null;
 let splashWindow = null;
 let dockWindow = null;
+let miniMenuAnchor = null;
 // 左右两个 BrowserView：left = 数据源网页 / right = 学校系统网页
 let leftBrowserView = null;
 let rightBrowserView = null;
@@ -115,6 +435,8 @@ let preventAccidentalClose = false;
 let tray = null;
 let isQuitting = false;
 
+// === CINSIDEmini 独立入口标记（逻辑已提前到 userData/单实例锁之前）===
+
 // === 单实例锁：防误关把窗口最小化到托盘后，用户再从快捷方式启动 ===
 // 若不开锁会再起一整套 electron（6+ 进程）——旧实例还躺在托盘里，
 // 每"重启"一次进程翻一倍（2026-08-17 用户实测进程越来越多即此因）。
@@ -124,19 +446,29 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    debugLog(`[second-instance] 触发, detachedPanels keys=[${Object.keys(detachedPanels).join(",")}], 所有窗口数=${BrowserWindow.getAllWindows().length}`);
+  app.on("second-instance", (event, argv) => {
+    // 两个入口各管各的窗口：
+    //  - CINSIDEmini 图标（--cinside-mini）：只保证屏幕边缘 dock 侧边栏在位并前置，
+    //    不把 CINSIDE 本体大窗口拉到前台（mini 是独立轻量入口，不是本体的一个模式）；
+    //  - 普通 CINSIDE 入口（无该参数）：把本体主窗口唤到前台。
+    const wantMini = Array.isArray(argv) && argv.includes("--cinside-mini");
+    if (wantMini) {
+      // 已存在则仅 show+focus（函数内部处理），不会重复开
+      createDockWindow();
+    }
+    debugLog(`[second-instance] 触发 wantMini=${wantMini}, detachedPanels keys=[${Object.keys(detachedPanels).join(",")}], 所有窗口数=${BrowserWindow.getAllWindows().length}`);
     // 兜底清理：销毁所有残留分离面板窗口（含未在 detachedPanels 中的孤儿窗口），
     // 否则旧进程被唤起时前端 detached 状态仍为 true，导致"数据源面板自动分离"（奇偶交替现象）
     destroyDetachedPanels();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (!mainWindow.isVisible()) mainWindow.show();
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-      // 强制前端把所有 detached 状态复位为 false，主窗口重新渲染所有面板
-      const sides = ["left", "bottom", "browser-left", "browser-right", "browser-excel"];
-      for (const s of sides) {
-        try { mainWindow.webContents.send("panel-reattached", s); } catch (_) {}
+    if (!wantMini) {
+      // 主窗口可能已被用户关闭、dock 仍在运行：第二实例/托盘唤回时按需重建。
+      showOrCreateMainWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        // 强制前端把所有 detached 状态复位为 false，主窗口重新渲染所有面板
+        const sides = ["left", "bottom", "browser-left", "browser-right", "browser-excel"];
+        for (const s of sides) {
+          try { mainWindow.webContents.send("panel-reattached", s); } catch (_) {}
+        }
       }
     }
   });
@@ -192,7 +524,7 @@ function createWindow() {
     height: winH,
     minWidth: 1024,
     minHeight: 600,
-    title: "CINSIDE · 申请信息核验",
+    title: forceMini ? "CINSIDEmini · 右键直选" : "CINSIDE · 申请信息核验",
     show: false,
     icon: path.join(__dirname, "../../assets/app-icon.ico"),
     // 无边框窗口：移除系统标题栏和菜单栏
@@ -240,19 +572,30 @@ function createWindow() {
     return { action: "deny" };
   });
 
+  // CINSIDEmini 独立入口：环境变量 CINSIDE_MINI=1 启动时给页面加 ?mini=1，
+  // 前端据此默认开启 miniMode（标题栏 ⚡ 常亮，无需手动开开关）
+  const miniQuery = forceMini;
   if (isDev) {
-    mainWindow.loadURL("http://localhost:5173");
+    mainWindow.loadURL(miniQuery ? "http://localhost:5173/?mini=1" : "http://localhost:5173");
     // 只有显式开启调试模式时才打开 DevTools，避免普通用户看到
     if (process.env.CINSIDE_DEVTOOLS === "1") {
       mainWindow.webContents.openDevTools();
     }
   } else {
-    mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
+    mainWindow.loadFile(
+      path.join(__dirname, "../dist/index.html"),
+      miniQuery ? { query: { mini: "1" } } : undefined
+    );
   }
 
-  // 主窗口加载完成后关闭启动页并显示主窗口
+  // 主窗口加载完成后关闭启动页并显示主窗口。
+  // CINSIDEmini 独立入口（forceMini）例外：本体大窗口创建后保持隐藏，
+  // 只在屏幕边缘挂 dock 侧边栏（见 whenReady 中的 createDockWindow），
+  // 避免"双击 CINSIDEmini 图标却拉起整个 CINSIDE 本体"。
   mainWindow.webContents.on("did-finish-load", () => {
     closeSplashWindow();
+    // 独立 mini 启动时默认隐藏大窗口；但用户之后明确从 dock / 托盘要求唤回时必须显示。
+    if (forceMini && !(mainWindow && mainWindow._showRequested)) return;
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       mainWindow.focus();
@@ -330,8 +673,10 @@ function createWindow() {
   });
 
   mainWindow.on("closed", () => {
+    // 先断开主窗口引用，再关闭它的 BrowserView，避免对已销毁窗口调用 getBrowserViews。
+    // dock 是独立小应用，关闭 CINSIDE 主界面时必须保留，后端也继续为 dock 服务。
     mainWindow = null;
-    destroyDockWindow();
+    destroyBrowserViews();
     destroyDetachedPanels();
   });
 
@@ -387,54 +732,61 @@ function createTray() {
       .then((img) => { if (tray && !tray.isDestroyed() && !img.isEmpty()) tray.setImage(img); })
       .catch(() => {});
   }
-  tray.setToolTip("CINSIDE · 申请信息核验");
+  tray.setToolTip(forceMini ? "CINSIDEmini · 站外网页右键直选" : "CINSIDE · 申请信息核验");
 
-  const contextMenu = Menu.buildFromTemplate([
-    {
-      label: "显示主窗口",
-      click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      },
+  // 菜单按入口分工：mini 独立入口只围绕 dock 侧边栏，本体入口管理主窗口
+  const menuItems = forceMini
+    ? [
+        {
+          label: "显示 CINSIDEmini 侧边栏",
+          click: () => { createDockWindow(); },
+        },
+      ]
+    : [
+        {
+          label: "显示主窗口",
+          click: () => { showOrCreateMainWindow(); },
+        },
+        {
+          label: "最小化到托盘",
+          click: () => {
+            if (mainWindow) mainWindow.hide();
+          },
+        },
+      ];
+  menuItems.push({ type: "separator" }, {
+    label: forceMini ? "退出 CINSIDEmini" : "退出 CINSIDE",
+    click: () => {
+      isQuitting = true;
+      app.quit();
     },
-    {
-      label: "最小化到托盘",
-      click: () => {
-        if (mainWindow) mainWindow.hide();
-      },
-    },
-    { type: "separator" },
-    {
-      label: "退出 CINSIDE",
-      click: () => {
-        isQuitting = true;
-        app.quit();
-      },
-    },
-  ]);
-
-  tray.setContextMenu(contextMenu);
-
-  // 单击托盘图标：切换主窗口显示/隐藏
-  tray.on("click", () => {
-    if (!mainWindow) return;
-    if (mainWindow.isVisible() && mainWindow.isFocused()) {
-      mainWindow.hide();
-    } else {
-      mainWindow.show();
-      mainWindow.focus();
-    }
   });
+  tray.setContextMenu(Menu.buildFromTemplate(menuItems));
 
-  // 双击托盘图标：显示主窗口
-  tray.on("double-click", () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-  });
+  if (forceMini) {
+    // mini 形态：单击/双击托盘都是切换 dock 侧边栏，不把本体大窗口拉出来
+    const toggleDock = () => {
+      if (dockWindow && !dockWindow.isDestroyed()) {
+        destroyDockWindow();
+      } else {
+        createDockWindow();
+      }
+    };
+    tray.on("click", toggleDock);
+    tray.on("double-click", toggleDock);
+  } else {
+    // 单击托盘图标：切换主窗口显示/隐藏
+    tray.on("click", () => {
+      if (mainWindow && mainWindow.isVisible() && mainWindow.isFocused()) {
+        mainWindow.hide();
+      } else {
+        showOrCreateMainWindow();
+      }
+    });
+
+    // 双击托盘图标：显示主窗口（已关闭则重建）
+    tray.on("double-click", () => { showOrCreateMainWindow(); });
+  }
 }
 
 // ============ 左右两个 BrowserView 的统一工厂 ============
@@ -649,9 +1001,10 @@ function attachViewMessageRelay(view, side) {
     applyBlockRules(side);
   });
 
-  // LOOP 常驻右键绑定：整页加载完成后补武装（window 标记随导航丢失）
+  // LOOP 常驻右键绑定 / CINSIDEmini：整页加载完成后补武装（window 标记随导航丢失）
   view.webContents.on("did-finish-load", () => {
     if (loopBindArmed[side]) syncLoopBindArming(side);
+    if (miniArmed[side]) syncMiniArming(side);
   });
 
   // 加载状态变化：通知前端 loading 开始/结束
@@ -801,8 +1154,9 @@ function createPopupView(parentSide, url, win) {
         })
         .catch(() => {});
     }
-    // LOOP 常驻右键绑定：弹窗整页加载后同样补武装
+    // LOOP 常驻右键绑定 / CINSIDEmini：弹窗整页加载后同样补武装
     if (loopBindArmed[parentSide]) syncLoopBindArming(parentSide);
+    if (miniArmed[parentSide]) syncMiniArming(parentSide);
   });
 
   view.webContents.on("dom-ready", () => {
@@ -948,6 +1302,9 @@ const bindInputModeActive = { left: false, right: false };
 const loopBindArmed = { left: false, right: false };
 // 各侧当前 LOOP 列名：右键菜单置顶「⚡ LOOP 列」一键绑定项用
 const loopBindCol = { left: "", right: "" };
+// CINSIDEmini：常驻右键快捷动作菜单（无需进入任何模式，右键网页元素直接选「点击/输入/选中」）。
+// 独立于 picker 生命周期，由 syncMiniArming 在页面加载/导航后补注入。
+const miniArmed = { left: false, right: false };
 
 // 把 LOOP 常驻右键绑定标记注入指定 webContents（含 iframe 武装），幂等。
 // 监听器只装一次（__cinsideLoopCtxInstalled）；开关只改 __cinsideLoopBindArmed。
@@ -963,6 +1320,8 @@ function buildLoopBindArmScript(enabled, loopCol) {
   var handler = function (e) {
     // picker 在绑定模式下自己处理右键（onContextMenu 已接管），避免双菜单
     if (window.__cinsidePickerActive && window.__cinsideBindInputMode) return;
+    // CINSIDEmini 显式开启时优先接管（它的菜单口径更全：任意元素可点/输入/选中）
+    if (window.__cinsideMiniArmed) return;
     if (window.__cinsideOnContextMenu) {
       try { window.__cinsideOnContextMenu(e); } catch (_) {}
     }
@@ -992,7 +1351,48 @@ function buildLoopBindArmScript(enabled, loopCol) {
 `;
 }
 
-// 按当前状态把武装标记补到主 view / 脱离 view / 弹窗（页面导航会清掉 window 标记）
+// CINSIDEmini 常驻右键菜单武装：只挂 contextmenu 监听（不动左键拾取），
+// handler 调用 picker 脚本里的 __cinsideOnContextMenu（含 mini 菜单逻辑）。
+// 监听器只装一次（__cinsideMiniCtxInstalled）；开关只改 __cinsideMiniArmed。
+function buildMiniArmScript(enabled) {
+  return `
+(function () {
+  window.__cinsideMiniArmed = ${enabled ? "true" : "false"};
+  if (!${enabled ? "true" : "false"}) return 'disarmed';
+  if (window.__cinsideMiniCtxInstalled) return 'armed';
+  window.__cinsideMiniCtxInstalled = true;
+  var handler = function (e) {
+    // picker「绑定输入」模式优先；同一事件被多个常驻监听器投递时由 onContextMenu 内部去重
+    if (window.__cinsidePickerActive && window.__cinsideBindInputMode) return;
+    if (window.__cinsideOnContextMenu) {
+      try { window.__cinsideOnContextMenu(e); } catch (_) {}
+    }
+  };
+  var armDoc = function (doc) {
+    if (!doc || doc.__cinsideMiniCtxArmed) return;
+    try {
+      doc.addEventListener('contextmenu', handler, true);
+      doc.__cinsideMiniCtxArmed = true;
+    } catch (_) {}
+  };
+  var armAll = function () {
+    armDoc(document);
+    try {
+      var frames = document.querySelectorAll('iframe, frame');
+      for (var i = 0; i < frames.length; i++) {
+        try { armDoc(frames[i].contentDocument); } catch (_) {}
+      }
+    } catch (_) {}
+  };
+  armAll();
+  setTimeout(armAll, 800);
+  setTimeout(armAll, 2500);
+  return 'armed';
+})();
+`;
+}
+
+// 按当前状态把 LOOP 武装标记补到主 view / 脱离 view / 弹窗（页面导航会清掉 window 标记）
 function syncLoopBindArming(side) {
   const enabled = !!loopBindArmed[side];
   if (!enabled) return;
@@ -1006,6 +1406,32 @@ function syncLoopBindArming(side) {
   if (popup && popup.view && !popup.view.webContents.isDestroyed()) targets.push(popup.view.webContents);
   for (const wc of targets) {
     // picker 未注入时 onContextMenu 不存在：先注入 picker（保持停用态），再挂常驻右键
+    wc.executeJavaScript(`(function(){ if (!window.__cinsideOnContextMenu) { return 'need-picker'; } return 'ok'; })()`)
+      .then((r) => {
+        if (r === 'need-picker') {
+          return wc.executeJavaScript(ELEMENT_PICKER_SCRIPT)
+            .then(() => wc.executeJavaScript("window.__cinsidePickerActive = false; document.body.classList.remove('cinside-picking'); if (window.__cinsideRemoveFrameArms) { try { window.__cinsideRemoveFrameArms(); } catch (_) {} }"));
+        }
+      })
+      .then(() => wc.executeJavaScript(script))
+      .catch(() => {});
+  }
+}
+
+// CINSIDEmini：按当前状态把 mini 武装标记补到主 view / 脱离 view / 弹窗（window 标记随导航丢失）
+function syncMiniArming(side) {
+  const enabled = !!miniArmed[side];
+  if (!enabled) return;
+  const script = buildMiniArmScript(true);
+  const targets = [];
+  const mainView = side === "left" ? leftBrowserView : rightBrowserView;
+  if (mainView && mainView.webContents && !mainView.webContents.isDestroyed()) targets.push(mainView.webContents);
+  const detached = detachedPanels[`browser-${side}_view`];
+  if (detached && detached.webContents && !detached.webContents.isDestroyed()) targets.push(detached.webContents);
+  const popup = popupViews[side];
+  if (popup && popup.view && popup.view.webContents && !popup.view.webContents.isDestroyed()) targets.push(popup.view.webContents);
+  for (const wc of targets) {
+    // picker 未注入时 onContextMenu 不存在：先注入 picker（保持停用态），再挂 mini 右键
     wc.executeJavaScript(`(function(){ if (!window.__cinsideOnContextMenu) { return 'need-picker'; } return 'ok'; })()`)
       .then((r) => {
         if (r === 'need-picker') {
@@ -2226,12 +2652,251 @@ const ELEMENT_PICKER_SCRIPT = `
     _cinsideCtxMenu = null;
   }
 
-  function onContextMenu(e) {
-    // LOOP 常驻武装：不依赖 picker/绑定模式；否则维持原有"picker 激活 + 绑定模式"门槛
-    if (!window.__cinsideLoopBindArmed) {
-      if (!window.__cinsidePickerActive) return;
-      if (!window.__cinsideBindInputMode) return;
+  // ============ CINSIDEmini 左键拖框候选选择 ============
+  // 与站外受控 Chrome 的 mini_service 脚本保持同一交互：拖框 → 编号高光 → 点选确认。
+  if (!window.__cinsideStartMarquee) {
+    (function installMiniMarquee() {
+      var layer = null, dragBox = null, tip = null;
+      var dragging = false, startX = 0, startY = 0, candidates = [];
+      function onKey(e) { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup(); } }
+      function cleanup() {
+        if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
+        layer = null; dragBox = null; tip = null; dragging = false; candidates = [];
+        window.removeEventListener('keydown', onKey, true);
+        window.removeEventListener('resize', cleanup, true);
+        window.removeEventListener('scroll', cleanup, true);
+      }
+      function setTip(text) { if (tip) tip.textContent = text; }
+      function startMarquee() {
+        cleanup();
+        layer = document.createElement('div');
+        layer.id = 'cinside-mini-marquee-layer';
+        layer.style.cssText = 'position:fixed;inset:0;z-index:2147483647;cursor:crosshair;background:transparent;font-family:system-ui,sans-serif;';
+        tip = document.createElement('div');
+        tip.style.cssText = 'position:fixed;left:50%;top:14px;transform:translateX(-50%);padding:7px 12px;border-radius:8px;' +
+          'background:rgba(49,46,129,.96);color:#fff;font-size:12px;box-shadow:0 6px 20px rgba(49,46,129,.28);white-space:nowrap;';
+        tip.textContent = '左键长按拖框选择元素 · Esc 取消';
+        dragBox = document.createElement('div');
+        dragBox.style.cssText = 'position:fixed;display:none;border:1.5px solid #6366f1;background:rgba(99,102,241,.10);' +
+          'box-shadow:0 0 0 1px rgba(255,255,255,.7) inset;pointer-events:none;border-radius:3px;';
+        layer.appendChild(tip); layer.appendChild(dragBox);
+        layer.addEventListener('pointerdown', onDown, true);
+        layer.addEventListener('pointermove', onMove, true);
+        layer.addEventListener('pointerup', onUp, true);
+        layer.addEventListener('pointercancel', cleanup, true);
+        layer.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); cleanup(); }, true);
+        document.body.appendChild(layer);
+        window.addEventListener('keydown', onKey, true);
+        window.addEventListener('resize', cleanup, true);
+        window.addEventListener('scroll', cleanup, true);
+      }
+      function onDown(e) {
+        if (e.button !== 0) return;
+        if (candidates.length) return;
+        e.preventDefault(); e.stopPropagation();
+        dragging = true; startX = e.clientX; startY = e.clientY;
+        dragBox.style.display = 'block';
+        dragBox.style.left = startX + 'px'; dragBox.style.top = startY + 'px';
+        dragBox.style.width = '0px'; dragBox.style.height = '0px';
+        try { layer.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      function onMove(e) {
+        if (!dragging) return;
+        e.preventDefault(); e.stopPropagation();
+        dragBox.style.left = Math.min(startX, e.clientX) + 'px';
+        dragBox.style.top = Math.min(startY, e.clientY) + 'px';
+        dragBox.style.width = Math.abs(e.clientX - startX) + 'px';
+        dragBox.style.height = Math.abs(e.clientY - startY) + 'px';
+      }
+      function onUp(e) {
+        if (!dragging) return;
+        e.preventDefault(); e.stopPropagation(); dragging = false;
+        var x = Math.min(startX, e.clientX), y = Math.min(startY, e.clientY);
+        var w = Math.abs(e.clientX - startX), h = Math.abs(e.clientY - startY);
+        if (w < 8 || h < 8) { dragBox.style.display = 'none'; setTip('框选范围太小，请重新拖框 · Esc 取消'); return; }
+        collect(x, y, w, h);
+      }
+      function collect(x, y, w, h) {
+        var right = x + w, bottom = y + h, found = [];
+        var all = document.querySelectorAll('body *');
+        var vw = innerWidth || document.documentElement.clientWidth;
+        var vh = innerHeight || document.documentElement.clientHeight;
+        for (var i = 0; i < all.length; i++) {
+          var el = all[i];
+          if (!el || (el.closest && el.closest('#cinside-mini-marquee-layer'))) continue;
+          var tag = (el.nodeName || '').toLowerCase();
+          if (tag === 'script' || tag === 'style' || tag === 'link' || tag === 'meta' || tag === 'noscript') continue;
+          var r = el.getBoundingClientRect();
+          if (!r || r.width < 3 || r.height < 3 || r.bottom < y || r.top > bottom || r.right < x || r.left > right) continue;
+          var st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+          var ix = Math.max(0, Math.min(r.right, right) - Math.max(r.left, x));
+          var iy = Math.max(0, Math.min(r.bottom, bottom) - Math.max(r.top, y));
+          if (ix * iy <= 0) continue;
+          var area = r.width * r.height;
+          var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          var centerInside = cx >= x && cx <= right && cy >= y && cy <= bottom;
+          if (!centerInside && (ix * iy) / area < 0.18) continue;
+          if (tag === 'html' || tag === 'body' || area > vw * vh * 0.82) continue;
+          found.push({ el: el, rect: r, area: area });
+        }
+        found.sort(function (a, b) { return a.area - b.area; });
+        candidates = found.slice(0, 30);
+        if (!candidates.length) { dragBox.style.display = 'none'; setTip('框内没有可选元素，请重新拖框 · Esc 取消'); return; }
+        dragBox.style.display = 'none';
+        layer.style.pointerEvents = 'none';
+        if (candidates.length === 1) { choose(0); return; }
+        setTip('发现 ' + candidates.length + ' 个元素，点击编号确认 · Esc 取消');
+        candidates.forEach(drawCandidate);
+      }
+      function drawCandidate(c, idx) {
+        var r = c.rect;
+        var frame = document.createElement('div');
+        frame.style.cssText = 'position:fixed;left:' + r.left + 'px;top:' + r.top + 'px;width:' + Math.max(2, r.width) +
+          'px;height:' + Math.max(2, r.height) + 'px;border:1.5px solid rgba(99,102,241,.95);border-radius:3px;' +
+          'background:rgba(99,102,241,.055);pointer-events:auto;cursor:pointer;box-sizing:border-box;';
+        frame.title = '选择第 ' + (idx + 1) + ' 个元素';
+        frame.onclick = function (e) { e.preventDefault(); e.stopPropagation(); choose(idx); };
+        var num = document.createElement('button');
+        num.textContent = String(idx + 1);
+        num.title = '选择第 ' + (idx + 1) + ' 个元素';
+        num.style.cssText = 'position:fixed;left:' + Math.max(2, r.left + 2) + 'px;top:' + Math.max(2, r.top + 2) +
+          'px;min-width:18px;height:18px;padding:0 4px;border:none;border-radius:5px;background:#4f46e5;color:#fff;' +
+          'font:700 11px/18px system-ui,sans-serif;cursor:pointer;pointer-events:auto;box-shadow:0 2px 7px rgba(49,46,129,.35);';
+        num.onclick = function (e) { e.preventDefault(); e.stopPropagation(); choose(idx); };
+        layer.appendChild(frame); layer.appendChild(num);
+      }
+      function choose(idx) {
+        var c = candidates[idx];
+        if (!c || !c.el) return;
+        var el = c.el, tag = el.nodeName ? el.nodeName.toLowerCase() : '';
+        var payload = {
+          kind: 'mini-action', action: 'pick', selector: buildSelector(el),
+          label: getLabel(el), tag: tag, value: el.value || el.innerText || '', source: 'marquee',
+        };
+        cleanup();
+        window.__cinsidePostMessage(payload);
+      }
+      window.__cinsideStartMarquee = startMarquee;
+      window.__cinsideCancelMarquee = cleanup;
+    })();
+  }
+
+  // ============ CINSIDEmini 动作菜单 ============
+  // 开启 mini 后右键任意网页元素：输入框可选「输入」（进入列选择），
+  // 按钮/链接可选「点击」，所有元素可选「选中此元素」（记录为步骤）。
+  // 输入项点击后复用绑定输入的列选择流程（context-menu-request/response）。
+  function buildMiniCtxMenu(e, el, selector, menuDoc, menuWin) {
+    var elTag = el.nodeName ? el.nodeName.toLowerCase() : '';
+    var isBtnLink = elTag === 'button' || elTag === 'a' ||
+      (el.getAttribute && /^(button|link)$/i.test(el.getAttribute('role') || '')) ||
+      (el.closest && el.closest('button, a'));
+    var isInput = isInputEl(el);
+    var kindText = isInput ? '输入框' : (isBtnLink ? '按钮 / 链接' : '网页元素 ' + (elTag || '').toUpperCase());
+
+    _removeCtxMenu();
+    var menu = menuDoc.createElement('div');
+    menu.id = 'cinside-ctx-menu';
+    menu.style.cssText = 'position:fixed;z-index:999999;background:#fff;border:1px solid #e2e8f0;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.15);padding:4px 0;min-width:190px;max-height:300px;overflow-y:auto;font-size:13px;font-family:system-ui,-apple-system,sans-serif;';
+    menu.style.left = e.clientX + 'px';
+    menu.style.top = e.clientY + 'px';
+
+    var title = menuDoc.createElement('div');
+    title.style.cssText = 'padding:6px 14px 5px;font-size:11px;color:#6366f1;font-weight:700;border-bottom:1px solid #eef2ff;margin-bottom:3px;';
+    title.textContent = '⚡ CINSIDEmini · ' + kindText;
+    menu.appendChild(title);
+
+    var closeHandler = function (ev) {
+      if (_cinsideCtxMenu && !_cinsideCtxMenu.contains(ev.target)) {
+        _removeCtxMenu();
+        menuDoc.removeEventListener('pointerdown', closeHandler, true);
+      }
+    };
+    menuDoc.addEventListener('pointerdown', closeHandler, true);
+
+    var done = function () {
+      _removeCtxMenu();
+      menuDoc.removeEventListener('pointerdown', closeHandler, true);
+    };
+
+    // keep=true：点击后不关菜单（用于「输入」——菜单要原地切换为列列表，
+    // 此时菜单已被 loading 占位，response 回调还要往同一个容器里填充列）
+    function addItem(text, primary, onClick, keep) {
+      var it = menuDoc.createElement('div');
+      it.style.cssText = 'padding:7px 14px;cursor:pointer;display:flex;align-items:center;gap:7px;transition:background .1s;' +
+        (primary ? 'color:#6366f1;font-weight:600;' : 'color:#334155;');
+      it.textContent = text;
+      it.addEventListener('mouseenter', function () { it.style.background = '#f1f5f9'; });
+      it.addEventListener('mouseleave', function () { it.style.background = ''; });
+      it.addEventListener('click', function () { if (!keep) done(); onClick(); });
+      menu.appendChild(it);
     }
+
+    // 动作一：输入（仅输入类元素）→ 切换为列选择菜单（复用绑定输入通道）
+    if (isInput) {
+      addItem('✍️ 输入（绑定 Excel 列）', true, function () {
+        menu.innerHTML = '';
+        var loading = menuDoc.createElement('div');
+        loading.style.cssText = 'padding:8px 14px;color:#94a3b8;font-size:12px;';
+        loading.textContent = '加载列列表…';
+        menu.appendChild(loading);
+        window.__cinsidePostMessage({
+          kind: 'context-menu-request',
+          selector: selector,
+          label: getLabel(el),
+        });
+      }, true);
+    }
+    // 动作二：点击
+    addItem(isBtnLink ? '🖱️ 点击此按钮' : '🖱️ 点击此处', false, function () {
+      window.__cinsidePostMessage({
+        kind: 'mini-action',
+        action: 'click',
+        selector: selector,
+        label: getLabel(el),
+        tag: elTag,
+        value: el.value || '',
+      });
+    });
+    // 动作三：选中
+    var pickItem = addItem('📌 选中此元素', false, function () {
+      window.__cinsidePostMessage({
+        kind: 'mini-action',
+        action: 'pick',
+        selector: selector,
+        label: getLabel(el),
+        tag: elTag,
+        value: el.value || el.innerText || '',
+      });
+    });
+    var marqueeBtn = menuDoc.createElement('span');
+    marqueeBtn.textContent = '框选';
+    marqueeBtn.title = '长按左键拖框，再从高亮候选元素中选择';
+    marqueeBtn.style.cssText = 'margin-left:auto;flex:none;border:1px solid #c7d2fe;background:#eef2ff;color:#4f46e5;' +
+      'font:700 10px/18px system-ui,sans-serif;padding:0 7px;border-radius:5px;cursor:pointer;';
+    marqueeBtn.addEventListener('click', function (ev) {
+      ev.preventDefault(); ev.stopPropagation(); done();
+      if (typeof window.__cinsideStartMarquee === 'function') window.__cinsideStartMarquee();
+    });
+    pickItem.appendChild(marqueeBtn);
+
+    menuDoc.body.appendChild(menu);
+    _cinsideCtxMenu = menu;
+    // 防出视口（iframe 内用 iframe 自己的视口尺寸）
+    var rect = menu.getBoundingClientRect();
+    if (rect.right > menuWin.innerWidth) menu.style.left = (menuWin.innerWidth - rect.width - 8) + 'px';
+    if (rect.bottom > menuWin.innerHeight) menu.style.top = (menuWin.innerHeight - rect.height - 8) + 'px';
+  }
+
+  function onContextMenu(e) {
+    // 同一事件可能被多个常驻监听器（picker 本体 / LOOP / mini）重复投递：只处理一次
+    try { if (e.__cinsideCtxDone) return; } catch (_) {}
+    var inBindMode = !!(window.__cinsidePickerActive && window.__cinsideBindInputMode);
+    // CINSIDEmini：显式开启后任意网页元素可弹「点击/输入/选中」菜单（优先于 LOOP 常驻）
+    var miniMode = !!window.__cinsideMiniArmed && !inBindMode;
+    // LOOP 常驻武装：不依赖 picker/绑定模式；mini 未接管时生效
+    var loopMode = !!window.__cinsideLoopBindArmed && !inBindMode && !miniMode;
+    if (!inBindMode && !miniMode && !loopMode) return;
     // 找到目标元素（同 onPick 逻辑）
     var rawTarget = null;
     try {
@@ -2246,21 +2911,22 @@ const ELEMENT_PICKER_SCRIPT = `
     if (!rawTarget || rawTarget.nodeType !== 1) return;
 
     var el = findInputFromTarget(rawTarget, e.clientX, e.clientY) || rawTarget;
-    // LOOP 常驻武装下（未进绑定模式）：只对真正的输入类元素弹菜单，
-    // 按钮/链接/纯文本区域放行为浏览器默认右键，不吞整页右键。
-    // 绑定模式下与左键口径一致：识别失败的输入框容器/占位 div 也兜底弹菜单。
     var elTag = el.nodeName ? el.nodeName.toLowerCase() : '';
     var isBtnLink = elTag === 'button' || elTag === 'a' ||
       (el.getAttribute && /^(button|link)$/i.test(el.getAttribute('role') || '')) ||
       (el.closest && el.closest('button, a'));
-    if (isBtnLink) return;
-    var inBindMode = !!(window.__cinsidePickerActive && window.__cinsideBindInputMode);
-    if (!isInputEl(el) && !inBindMode) return;
+    // 绑定/LOOP 模式：只对输入类元素弹菜单，按钮/链接放行给浏览器默认右键；
+    // mini 模式：任意元素都接管右键（识别失败的输入框容器也一并兜底）。
+    if (!miniMode) {
+      if (isBtnLink) return;
+      if (!isInputEl(el) && !inBindMode) return;
+    }
 
-    // 确认是输入目标后才拦截右键
+    // 确认接管后才拦截右键并打事件去重标记
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+    try { e.__cinsideCtxDone = true; } catch (_) {}
 
     // 先移除旧菜单
     _removeCtxMenu();
@@ -2271,6 +2937,12 @@ const ELEMENT_PICKER_SCRIPT = `
 
     // 向主进程请求 Excel 列列表（通过 IPC，携带目标元素选择器）
     var selector = buildSelector(el);
+
+    // CINSIDEmini：动作选择菜单（「输入」项点击后复用下面的列选择流程）
+    if (miniMode) {
+      buildMiniCtxMenu(e, el, selector, menuDoc, menuWin);
+      return;
+    }
     var menuId = 'ctx-' + Date.now();
 
     // 创建悬浮菜单容器（loading 状态）
@@ -2896,7 +3568,8 @@ async function cleanupStaleBackend() {
   const holder = await findPidOnPort(BACKEND_PORT);
   if (!holder) return;
   const name = await getProcessName(holder);
-  const isOurs = name === "python.exe" || name === "python" || name === "cinside-backend.exe";
+  const isOurs = name === "python.exe" || name === "python"
+    || name === "cinside-backend.exe" || name === "cinside-backend-mini.exe";
   if (!isOurs) {
     debugLog(`[backend] port ${BACKEND_PORT} occupied by unrelated process "${name}" (PID ${holder}), skip killing`);
     return;
@@ -2917,13 +3590,20 @@ function startBackend() {
     // 开发环境：使用虚拟环境中的 Python
     const backendDir = path.join(__dirname, "../../backend");
     backendExe = path.join(backendDir, ".venv", "Scripts", "python.exe");
-    backendArgs = ["-m", "uvicorn", "app.main:app", "--port", String(BACKEND_PORT)];
+    // mini 用 run_mini.py（只挂 mini 路由 + 分享码取卡），与主程序全量入口分开
+    backendArgs = forceMini
+      ? ["run_mini.py", "--port", String(BACKEND_PORT)]
+      : ["-m", "uvicorn", "app.main:app", "--port", String(BACKEND_PORT)];
     backendCwd = backendDir;
   } else {
     // 生产环境：使用 PyInstaller 打包后的可执行文件
     // electron-builder extraResources 会把文件放到 process.resourcesPath 下
     const resourcesPath = process.resourcesPath || path.join(__dirname, "../..");
-    backendExe = path.join(resourcesPath, "backend", "cinside-backend.exe");
+    // mini 包里的后端是 cinside-backend-mini.exe（轻量版，约 1/6 体积）
+    backendExe = path.join(
+      resourcesPath, "backend",
+      forceMini ? "cinside-backend-mini.exe" : "cinside-backend.exe"
+    );
     backendArgs = ["--port", String(BACKEND_PORT)];
     backendCwd = path.join(resourcesPath, "backend");
   }
@@ -3070,8 +3750,9 @@ app.whenReady().then(async () => {
     }
   } catch (e) { debugLog(`[blockcss] register preload failed: ${e.message}`); }
 
-  createSplashWindow();
-  // 清理历史下载临时文件（>24h）：LOOP 捕获的原始文件只在本轮使用，跨轮残留会持续占磁盘
+  // CINSIDEmini 独立入口不弹启动页：dock 侧边栏是本地文件秒开，无需等待本体页面
+  if (!forceMini) createSplashWindow();
+  // 清理历史下载临时文件(>24h)
   try {
     const dlDir = path.join(app.getPath("temp"), "cinside-downloads");
     if (fs.existsSync(dlDir)) {
@@ -3086,8 +3767,13 @@ app.whenReady().then(async () => {
   } catch (e) { debugLog(`[download] 清理历史临时文件失败: ${e && e.message}`); }
   await cleanupStaleBackend();
   startBackend();
+  startSkillInboxWatcher();
   createWindow();
   createBrowserViews();
+
+  // CINSIDEmini 独立入口：不把本体大窗口拉到前台，直接把屏幕边缘的 dock 侧边栏挂出来。
+  // dock.html 是本地文件，无需等主窗口页面加载完成，秒开。
+  if (forceMini) createDockWindow();
 
   // 主窗口加载完成后：通知前端所有面板均已吸附（复位 detached 状态），
   // 并再做两次延迟清理（300ms + 2000ms），兜住 Windows 恢复窗口晚到的边界情况。
@@ -3095,6 +3781,9 @@ app.whenReady().then(async () => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.once("did-finish-load", () => {
       debugLog("[startup] 主窗口加载完成，发送 panel-reattached 复位前端状态");
+      setTimeout(flushSkillInboxToMain, 800);
+      setTimeout(flushPendingSkillsFromMini, 1800);
+      setTimeout(flushSharedDataToMain, 1000);
       const sides = ["left", "bottom", "browser-left", "browser-right", "browser-excel"];
       for (const s of sides) {
         try { mainWindow.webContents.send("panel-reattached", s); } catch (_) {}
@@ -3945,6 +4634,9 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
+  // 主窗口关闭后 dock 可能仍在运行：不能退出整个应用、停掉后端，
+  // 否则侧边栏会变成无法请求数据的空壳。真正退出由托盘「退出 CINSIDE」触发。
+  if (dockWindow && !dockWindow.isDestroyed()) return;
   destroyDetachedPanels();
   destroyBrowserViews();
   stopBackend();
@@ -3996,6 +4688,10 @@ ipcMain.handle("backend-status", () => backendReady);
 ipcMain.on("get-api-token", (event) => {
   event.returnValue = API_TOKEN;
   debugLog(`[api-auth] 已向渲染进程下发令牌（模式 ${API_AUTH_MODE}，长度 ${API_TOKEN.length}）`);
+});
+
+ipcMain.on("get-backend-port", (event) => {
+  event.returnValue = BACKEND_PORT;
 });
 
 // 在文件管理器中显示文件
@@ -4408,6 +5104,26 @@ ipcMain.handle("view-set-loop-bind-armed", (_event, side, enabled, loopCol) => {
   }
   // 关闭：主 view / 脱离 view / 弹窗都清标记（监听器留着但 handler 首行判断标记，无副作用）
   const off = "window.__cinsideLoopBindArmed = false;";
+  const mainView = side === "left" ? leftBrowserView : rightBrowserView;
+  if (mainView && !mainView.webContents.isDestroyed()) mainView.webContents.executeJavaScript(off).catch(() => {});
+  const detached = detachedPanels[`browser-${side}_view`];
+  if (detached && !detached.webContents.isDestroyed()) detached.webContents.executeJavaScript(off).catch(() => {});
+  const popup = popupViews[side];
+  if (popup && popup.view && !popup.view.webContents.isDestroyed()) popup.view.webContents.executeJavaScript(off).catch(() => {});
+  return { ok: true };
+});
+
+// CINSIDEmini 开关：开启后网页侧常驻右键菜单，直接对任意元素选择「点击 / 输入 / 选中」
+ipcMain.handle("view-set-mini-mode", (_event, side, enabled) => {
+  if (side !== "left" && side !== "right") return { ok: false };
+  miniArmed[side] = !!enabled;
+  debugLog(`[main] mini-mode side=${side} enabled=${!!enabled}`);
+  if (enabled) {
+    syncMiniArming(side);
+    return { ok: true };
+  }
+  // 关闭：主 view / 脱离 view / 弹窗都清标记（监听器留着但 handler 首行判断标记，无副作用）
+  const off = "window.__cinsideMiniArmed = false;";
   const mainView = side === "left" ? leftBrowserView : rightBrowserView;
   if (mainView && !mainView.webContents.isDestroyed()) mainView.webContents.executeJavaScript(off).catch(() => {});
   const detached = detachedPanels[`browser-${side}_view`];
@@ -5057,12 +5773,13 @@ let dockMode = "strip"; // 'strip' | 'picker' | 'collapsed'
 let dockEdge = "right"; // 'left' | 'right'
 const DOCK_STRIP = { w: 240, h: 520 };
 const DOCK_PICKER = { w: 360, h: 520 };
-const DOCK_COLLAPSED = { w: 48, h: 48 };
+// 固定舞台：240px 面板 + 18px 外侧收起柄；窗口不随动画逐帧 resize。
+const DOCK_STAGE = { w: 258, h: 520 };
 
 function dockBoundsForMode(mode, edge, keepPos) {
   const { screen } = require("electron");
   let x, y;
-  const size = mode === "picker" ? DOCK_PICKER : (mode === "collapsed" ? DOCK_COLLAPSED : DOCK_STRIP);
+  const size = mode === "picker" ? DOCK_PICKER : DOCK_STAGE;
   if (keepPos && dockWindow && !dockWindow.isDestroyed()) {
     // 形态切换时保持靠边的内侧边缘不动
     const b = dockWindow.getBounds();
@@ -5075,6 +5792,22 @@ function dockBoundsForMode(mode, edge, keepPos) {
     y = disp.y + Math.round((disp.height - size.h) / 2);
   }
   return { x, y, width: size.w, height: size.h };
+}
+
+// 主窗口被关闭后可从 dock / 托盘重新创建；后端与 dock 在这期间保持运行。
+function showOrCreateMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow._showRequested = true;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    try { mainWindow.webContents.focus(); } catch (_) {}
+    return mainWindow;
+  }
+  createWindow();
+  createBrowserViews();
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow._showRequested = true;
+  return mainWindow;
 }
 
 function createDockWindow() {
@@ -5095,7 +5828,7 @@ function createDockWindow() {
     fullscreenable: false,
     transparent: true,
     backgroundColor: "#00000000",
-    title: "CINSIDE 外挂",
+    title: "CINSIDEmini",
     icon: path.join(__dirname, "../../assets/app-icon.ico"),
     webPreferences: {
       preload: path.join(__dirname, "dock-preload.cjs"),
@@ -5104,8 +5837,39 @@ function createDockWindow() {
     },
   });
   dockWindow.setAlwaysOnTop(true, "screen-saver");
-  dockWindow.loadFile(path.join(__dirname, "dock.html"));
+  // 独立入口带 mini=1，dock 设置页据此隐藏“创建桌面快捷方式”；
+  // 从原版 CINSIDE 打开的 dock 不带参数，仍可在没有快捷方式时提示创建。
+  dockWindow.loadFile(
+    path.join(__dirname, "dock.html"),
+    forceMini ? { query: { mini: "1" } } : undefined
+  );
   dockWindow.setMenu(null);
+  dockWindow.webContents.once("did-finish-load", () => {
+    try { dockWindow.webContents.send("dock-edge", dockEdge); } catch (_) {}
+  });
+
+  // dock 一打开就自动拉起受控 Chrome：用户不必先手点「启动受控 Chrome」，
+  // 否则「站外网页」永远 0 个标签、一直转圈。启动失败不阻塞 dock 使用
+  // （dock.html 仍会显示引导，用户可手动重试）。
+  setTimeout(() => {
+    Promise.resolve(launchControlledChrome()).catch((e) => {
+      debugLog(`[dock] auto launch controlled browser failed: ${e && e.message ? e.message : e}`);
+    });
+  }, 600);
+
+  // 站外 mini 回传：受控 Chrome 页面里 console.log('[cinside-mini]', ...)
+  // 由后端 CDP 事件通道转发到主进程，再投递给 mini 窗口（见 mini-relay 转发）
+  dockWindow.webContents.on("console-message", (details, _level, legacyMessage) => {
+    const message = details && typeof details.message === "string" ? details.message : legacyMessage;
+    if (typeof message !== "string") return;
+    const tag = "[cinside-mini]";
+    if (message.startsWith(tag)) {
+      try {
+        const payload = JSON.parse(message.slice(tag.length).trim());
+        debugLog(`[mini-relay] ${JSON.stringify(payload)}`);
+      } catch (_) {}
+    }
+  });
 
   // 拖动结束后吸附到最近的左右边缘
   dockWindow.on("moved", () => {
@@ -5115,6 +5879,11 @@ function createDockWindow() {
     const disp = screen.getDisplayMatching(b).workArea;
     const centerX = b.x + b.width / 2;
     dockEdge = centerX < disp.x + disp.width / 2 ? "left" : "right";
+    try {
+      if (dockWindow && !dockWindow.isDestroyed()) {
+        dockWindow.webContents.send("dock-edge", dockEdge);
+      }
+    } catch (_) {}
     const x = dockEdge === "right" ? disp.x + disp.width - b.width : disp.x;
     const y = Math.min(Math.max(b.y, disp.y), disp.y + disp.height - b.height);
     dockWindow.setBounds({ x, y, width: b.width, height: b.height });
@@ -5135,6 +5904,12 @@ function createDockWindow() {
 }
 
 function destroyDockWindow() {
+  // dock 关闭后不再接管 Chrome 顶部右键；重新打开时由 mini-native-status 恢复。
+  try { stopMiniNativeHost(); } catch (_) {}
+  if (miniMenuAnchor && !miniMenuAnchor.isDestroyed()) {
+    try { miniMenuAnchor.destroy(); } catch (_) {}
+  }
+  miniMenuAnchor = null;
   if (dockWindow && !dockWindow.isDestroyed()) {
     dockWindow.destroy();
   }
@@ -5266,30 +6041,353 @@ ipcMain.handle("dock-toggle", () => {
 
 ipcMain.handle("dock-is-open", () => !!(dockWindow && !dockWindow.isDestroyed()));
 
-ipcMain.on("dock-show-main", () => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+// 原版结果区读取 mini 步骤：优先当前后端数据目录，再兼容独立 mini / dev 目录。
+// 按当前运行形态的固定优先级读取 mini 步骤，避免 dev/prod 数据目录互相抢占。
+ipcMain.handle("mini-steps-snapshot", () => {
+  try {
+    const appData = app.getPath("appData");
+    const sharedProd = path.join(appData, "CINSIDE", "_mini", "steps.json");
+    const sharedDev = path.join(__dirname, "../../backend/_mini/steps.json");
+    // 顺序即优先级：当前形态使用的后端数据目录必须优先，不能按 mtime 被另一个
+    // 测试实例刚清空的文件抢走；否则正式版结果区会突然显示 0 条。
+    const candidates = isDev
+      ? [
+          sharedDev,
+          path.join(appData, "CINSIDE-dev", "_mini", "steps.json"),
+          sharedProd,
+          path.join(appData, "CINSIDEmini", "_mini", "steps.json"),
+          path.join(appData, "CINSIDE-mini-dev", "_mini", "steps.json"),
+        ]
+      : [
+          sharedProd,
+          path.join(appData, "CINSIDEmini", "_mini", "steps.json"),
+          path.join(appData, "CINSIDE-dev", "_mini", "steps.json"),
+          path.join(appData, "CINSIDE-mini-dev", "_mini", "steps.json"),
+          sharedDev,
+        ];
+    const file = candidates.find((p) => {
+      try { return fs.existsSync(p); } catch (_) { return false; }
+    });
+    if (!file) return { ok: true, steps: [], mtime: 0 };
+    const stat = fs.statSync(file);
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    return {
+      ok: true,
+      steps: Array.isArray(parsed) ? parsed : [],
+      mtime: stat.mtimeMs,
+      source: file,
+    };
+  } catch (e) {
+    return { ok: false, steps: [], error: e && e.message ? e.message : String(e) };
   }
+});
+
+// ============ 桌面 CINSIDEmini 快捷方式 ============
+// 原版 CINSIDE：CINSIDE.exe --cinside-mini（独立 userData / 端口）。
+// 便携版：必须指向 PORTABLE_EXECUTABLE_FILE（用户下载的原始 exe），
+// 不能指向 process.execPath —— 那是每次启动解压出来的 %TEMP% 副本，退出后可能失效。
+const MINI_LNK_DESCRIPTION = "CINSIDEmini · 站外网页右键直选";
+function miniDesktopShortcutPath() {
+  // 自动化测试可指定独立目录；正式运行始终使用当前 Windows 用户桌面。
+  const overrideDir = process.env.CINSIDE_MINI_DESKTOP_DIR;
+  const desktopDir = overrideDir ? path.resolve(overrideDir) : app.getPath("desktop");
+  try { fs.mkdirSync(desktopDir, { recursive: true }); } catch (_) {}
+  return path.join(desktopDir, "CINSIDEmini.lnk");
+}
+
+function readMiniShortcutState(lnk) {
+  const exists = fs.existsSync(lnk);
+  if (!exists) return { exists: false, managed: false };
+  try {
+    const info = shell.readShortcutLink(lnk);
+    // 只把带本功能描述的快捷方式视为“我们创建的”。
+    // 用户已有的启动脚本 / 安装版快捷方式即使同名，也不能在取消勾选时误删。
+    const managed = info.description === MINI_LNK_DESCRIPTION || info.appUserModelId === "com.cinside.mini";
+    return { exists: true, managed, target: info.target || "" };
+  } catch (_) {
+    return { exists: true, managed: false };
+  }
+}
+
+function miniShortcutLaunchSpec() {
+  let target = process.execPath;
+  const portableFile = process.env.PORTABLE_EXECUTABLE_FILE;
+  if (portableFile && fs.existsSync(portableFile)) target = portableFile;
+  const args = [];
+  if (isDev) {
+    args.push(`"${app.getAppPath()}"`, "--cinside-mini");
+  } else if (!forceMini) {
+    args.push("--cinside-mini");
+  }
+  let icon = target;
+  const iconCandidates = [
+    path.join(__dirname, "../../assets/app-icon.ico"),
+    path.join(process.resourcesPath || "", "assets", "app-icon.ico"),
+    path.join(app.getAppPath(), "assets", "app-icon.ico"),
+  ];
+  for (const p of iconCandidates) {
+    try { if (p && fs.existsSync(p)) { icon = p; break; } } catch (_) {}
+  }
+  return { target, args: args.join(" "), icon };
+}
+
+ipcMain.handle("mini-desktop-shortcut", (_event, payload) => {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "桌面快捷方式目前仅支持 Windows" };
+  }
+  const action = payload && payload.action;
+  const lnk = miniDesktopShortcutPath();
+  try {
+    if (action === "status") {
+      const st = readMiniShortcutState(lnk);
+      return {
+        ok: true,
+        // 任意来源的同名快捷方式都算“已有入口”，设置区无需再劝用户创建。
+        exists: st.exists,
+        managed: st.managed,
+        otherExists: st.exists && !st.managed,
+        path: lnk,
+      };
+    }
+    if (action === "remove") {
+      const st = readMiniShortcutState(lnk);
+      if (st.exists && !st.managed) {
+        return { ok: true, exists: true, otherExists: true, protected: true, path: lnk };
+      }
+      if (st.exists) fs.unlinkSync(lnk);
+      return { ok: true, exists: false, path: lnk };
+    }
+    if (action !== "create") return { ok: false, error: "未知的快捷方式操作" };
+    const spec = miniShortcutLaunchSpec();
+    shell.writeShortcutLink(lnk, fs.existsSync(lnk) ? "replace" : "create", {
+      target: spec.target,
+      args: spec.args,
+      icon: spec.icon,
+      iconIndex: 0,
+      description: MINI_LNK_DESCRIPTION,
+      workingDirectory: path.dirname(spec.target),
+      appUserModelId: "com.cinside.mini",
+    });
+    return { ok: true, exists: true, path: lnk };
+  } catch (e) {
+    debugLog(`[mini-shortcut] ${action} failed: ${e && e.message ? e.message : e}`);
+    return { ok: false, error: (e && e.message) || "快捷方式操作失败", path: lnk };
+  }
+});
+
+// mini 读取账号/收藏：共享文件与运行中的主程序 localStorage 合并（主程序优先，按 id/url 去重）
+ipcMain.handle("mini-sync-read", async (_event, keys) => {
+  const wanted = (Array.isArray(keys) ? keys : []).filter((k) => SYNC_KEYS.has(k));
+  const shared = readSharedData();
+  const mainData = await readMainLocalData(wanted).catch(() => null);
+  const out = {};
+  wanted.forEach((k) => {
+    out[k] = (mainData && mainData[k] != null) ? mainData[k] : (shared[k] != null ? shared[k] : null);
+  });
+  if (mainData) {
+    // 顺手把主程序数据回写共享文件，主程序未运行时 mini 也能读到最新值
+    const merged = { ...shared };
+    wanted.forEach((k) => { if (mainData[k] != null) merged[k] = mainData[k]; });
+    writeSharedData(merged);
+  }
+  return { ok: true, data: out };
+});
+
+// mini 写入账号/收藏：更新共享文件，并尽量直写运行中的主程序 localStorage
+ipcMain.handle("mini-sync-write", async (_event, payload) => {
+  const tombAdd = payload && payload.__tomb_add;
+  const entries = (payload && typeof payload === "object") ? Object.entries(payload) : [];
+  const valid = entries.filter(([k, v]) => SYNC_KEYS.has(k) && (v == null || typeof v === "string"));
+  if (!valid.length && !tombAdd) return { ok: false, error: "没有可同步的数据" };
+  const shared = readSharedData();
+  valid.forEach(([k, v]) => { shared[k] = v; });
+  if (tombAdd && typeof tombAdd === "object") {
+    const t = shared.__tombstones || { credIds: [], favUrls: [] };
+    if (Array.isArray(tombAdd.credIds)) t.credIds = [...new Set([...(t.credIds || []), ...tombAdd.credIds.map(String)])].slice(-500);
+    if (Array.isArray(tombAdd.favUrls)) t.favUrls = [...new Set([...(t.favUrls || []), ...tombAdd.favUrls.map(String)])].slice(-500);
+    shared.__tombstones = t;
+  }
+  writeSharedData(shared);
+  // 直写主程序（兼容旧版无 IPC）：整键覆盖，并通知主界面刷新
+  const expr = `(function(){var p=${JSON.stringify(Object.fromEntries(valid))};var tomb=${JSON.stringify(tombAdd || {})};` +
+    `Object.keys(p).forEach(function(k){try{if(p[k]==null)localStorage.removeItem(k);else localStorage.setItem(k,p[k]);}catch(e){}});` +
+    `try{` +
+    `  if (tomb.credIds && tomb.credIds.length) { var c=JSON.parse(localStorage.getItem('cinside_credentials')||'{}'); tomb.credIds.forEach(function(id){delete c[id];}); localStorage.setItem('cinside_credentials',JSON.stringify(c)); }` +
+    `  if (tomb.favUrls && tomb.favUrls.length) { ['cinside-favorite-sites-left','cinside-favorite-sites-right'].forEach(function(k){ var f=JSON.parse(localStorage.getItem(k)||'[]'); if(Array.isArray(f)){ f=f.filter(function(s){return !s||!s.url||tomb.favUrls.indexOf(s.url)<0;}); localStorage.setItem(k,JSON.stringify(f)); } }); }` +
+    `}catch(e){}` +
+    `try{window.dispatchEvent(new CustomEvent('cinside-mini-data-changed',{detail:{keys:Object.keys(p)}}));}catch(e){}return true;})()`;
+  let pushed = false;
+  const ports = [...new Set([process.env.CINSIDE_MAIN_CDP_PORT, isDev ? "9223" : "9222", "9222", "9223"].filter(Boolean).map(String))];
+  for (const port of ports) {
+    if (pushed) break;
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(600) });
+      if (!resp.ok) continue;
+      const list = await resp.json();
+      const target = (Array.isArray(list) ? list : []).find((t) => {
+        const u = String(t.url || "");
+        return t.type === "page" && t.webSocketDebuggerUrl && !/[?&]mini=1/.test(u) &&
+          (u.includes("dist/index.html") || u.includes("localhost:5173") || u.includes("127.0.0.1:5173"));
+      });
+      if (!target) continue;
+      pushed = await new Promise((resolve) => {
+        let done = false; let ws;
+        const fin = (v) => { if (done) return; done = true; try { if (ws) ws.close(); } catch (_) {} resolve(v); };
+        const timer = setTimeout(() => fin(false), 3500);
+        try {
+          ws = new WebSocket(target.webSocketDebuggerUrl);
+          ws.addEventListener("error", () => { clearTimeout(timer); fin(false); });
+          ws.addEventListener("open", () => ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } })));
+          ws.addEventListener("message", (ev) => {
+            const m = JSON.parse(ev.data);
+            if (m.id !== 1) return;
+            clearTimeout(timer); fin(true);
+          });
+        } catch (_) { clearTimeout(timer); fin(false); }
+      });
+    } catch (_) {}
+  }
+  return { ok: true, pushed };
+});
+
+// 切换 dock 贴靠屏幕左/右侧（dock 外侧的左右切换按钮）
+ipcMain.handle("dock-set-edge", (_event, edge) => {
+  dockEdge = edge === "left" ? "left" : "right";
+  if (dockWindow && !dockWindow.isDestroyed()) {
+    try {
+      const { screen } = require("electron");
+      const b = dockWindow.getBounds();
+      const disp = screen.getDisplayMatching(b).workArea;
+      const x = dockEdge === "right" ? disp.x + disp.width - b.width : disp.x;
+      const y = Math.min(Math.max(b.y, disp.y), disp.y + disp.height - b.height);
+      dockWindow.setBounds({ x, y, width: b.width, height: b.height });
+      dockWindow.webContents.send("dock-edge", dockEdge);
+    } catch (_) {}
+  }
+  return { ok: true, edge: dockEdge };
+});
+
+ipcMain.on("dock-show-main", () => {
+  showOrCreateMainWindow();
 });
 
 ipcMain.on("dock-close", () => {
   destroyDockWindow();
 });
 
-ipcMain.on("dock-set-mode", (_event, mode) => {
-  dockMode = mode === "picker" ? "picker" : (mode === "collapsed" ? "collapsed" : "strip");
-  if (dockWindow && !dockWindow.isDestroyed()) {
-    dockWindow.setBounds(dockBoundsForMode(dockMode, dockEdge, true));
+// mini 导入 LOOP 密钥卡片：解析后写入主程序共享收件箱。
+ipcMain.handle("mini-import-skill", async (_event, rawCode) => {
+  try {
+    const code = String(rawCode || "").trim();
+    let template;
+    if (/^CSL1:/i.test(code)) {
+      template = decodeOfflineSkillCode(code);
+    } else if (/^CSG:/i.test(code) || /^[0-9a-f]{20,}$/i.test(code)) {
+      template = await fetchOnlineSkillCode(code);
+    } else {
+      return { ok: false, error: "无法识别的密钥格式（应以 CSG: 或 CSL1: 开头）" };
+    }
+    const items = readSkillInbox().filter((x) => x && x.id !== template.id);
+    items.push(template);
+    if (!writeSkillInbox(items)) return { ok: false, error: "卡片已解析，但写入主程序卡片库失败" };
+    let delivered = deliverSkillToMain(template);
+    let legacyInjected = false;
+    if (!delivered) {
+      legacyInjected = await injectSkillIntoRunningMain(template);
+      delivered = legacyInjected;
+    }
+    if (legacyInjected) {
+      // 已经直接写进运行中主程序的 localStorage，无需再留待新 IPC 确认。
+      writeSkillInbox(readSkillInbox().filter((x) => x && x.id !== template.id));
+    }
+    return { ok: true, name: template.name, delivered, pending: !delivered };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
   }
 });
 
-// 悬浮条 / 主窗口访问后端插件 API 的代理（避免 CORS 与端口耦合）
-ipcMain.handle("plugin-api", async (_event, req) => {
-  const { path: apiPath, method = "GET", body } = req || {};
+// 主程序渲染层确认已把卡片写入 localStorage 后，才从收件箱移除。
+ipcMain.handle("mini-skill-ack", (_event, ids) => {
+  const done = new Set(Array.isArray(ids) ? ids.map(String) : []);
+  if (!done.size) return { ok: true };
+  const left = readSkillInbox().filter((tpl) => !done.has(String(tpl.id)));
+  writeSkillInbox(left);
+  return { ok: true, left: left.length };
+});
+
+ipcMain.handle("mini-skill-pending", () => ({ ok: true, templates: readSkillInbox() }));
+
+// mini 常驻期间定期重试：导入时主程序未启动，之后启动也能自动补写。
+ipcMain.handle("mini-skill-retry", async () => {
   try {
-    const resp = await fetch(`http://127.0.0.1:${BACKEND_PORT}${apiPath}`, {
+    await flushPendingSkillsFromMini();
+    return { ok: true, left: readSkillInbox().length };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+});
+
+let dockTransitionSeq = 0;
+
+ipcMain.handle("mini-focus-dock", () => {
+  if (!dockWindow || dockWindow.isDestroyed()) return { ok: false };
+  try {
+    if (dockWindow.isMinimized()) dockWindow.restore();
+    dockWindow.show();
+    dockWindow.moveTop();
+    dockWindow.focus();
+    try { dockWindow.webContents.focus(); } catch (_) {}
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.on("dock-set-mode", (event, mode) => {
+  const nextMode = mode === "picker" ? "picker" : (mode === "collapsed" ? "collapsed" : "strip");
+  if (!dockWindow || dockWindow.isDestroyed()) return;
+  const seq = ++dockTransitionSeq;
+  dockMode = nextMode;
+  const sender = event.sender;
+  const sendPhase = (phase) => {
+    try {
+      if (sender && !sender.isDestroyed()) sender.send("dock-mode-phase", { mode: nextMode, phase, seq });
+    } catch (_) {}
+  };
+
+  // 窗口尺寸恒定，仅用阶段事件驱动渲染层 transform 动画。
+  if (nextMode === "collapsed") {
+    sendPhase("collapse-up");
+    setTimeout(() => { if (seq === dockTransitionSeq) sendPhase("collapse-side"); }, 190);
+    setTimeout(() => { if (seq === dockTransitionSeq) sendPhase("collapse-ball"); }, 380);
+    setTimeout(() => { if (seq === dockTransitionSeq) sendPhase("done"); }, 720);
+  } else {
+    sendPhase("expand-line");
+    setTimeout(() => { if (seq === dockTransitionSeq) sendPhase("expand-down"); }, 180);
+    setTimeout(() => { if (seq === dockTransitionSeq) sendPhase("done"); }, 470);
+  }
+});
+
+// 透明舞台默认穿透；渲染层根据鼠标是否位于面板/球上来切换。
+// 否则收起后 240×520 的不可见窗口会挡住后面的 Chrome。
+ipcMain.on("dock-set-mouse-through", (_event, through) => {
+  if (!dockWindow || dockWindow.isDestroyed()) return;
+  try {
+    if (through) dockWindow.setIgnoreMouseEvents(true, { forward: true });
+    else dockWindow.setIgnoreMouseEvents(false);
+  } catch (e) {
+    debugLog(`[dock] setIgnoreMouseEvents failed: ${e && e.message ? e.message : e}`);
+  }
+});
+
+// CINSIDEmini 窗口访问后端 mini API 的代理（避免 CORS 与端口耦合）
+ipcMain.handle("mini-api", async (_event, req) => {
+  const { path: apiPath, method = "GET", body, query } = req || {};
+  try {
+    const qs = query && typeof query === "object"
+      ? "?" + Object.entries(query).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&")
+      : "";
+    const resp = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/mini/${String(apiPath || "").replace(/^\//, "")}${qs}`, {
       method,
       headers: {
         "Content-Type": "application/json",
@@ -5306,8 +6404,95 @@ ipcMain.handle("plugin-api", async (_event, req) => {
   }
 });
 
-// 启动带 CDP 调试端口的受控 Chrome（独立 profile，端口 9223，避开 Electron 自用的 9222）
-ipcMain.handle("dock-launch-chrome", async () => {
+// 启动带 CDP 调试端口的受控 Chrome（独立 profile，端口与后端 CINSIDE_PLUGIN_CDP_URL 一致）
+// 抽成函数供 dock 自动启动与手动按钮复用。
+let controlledChromeLaunching = false;
+let controlledChromeLastLaunchAt = 0;
+
+async function controlledChromeReady() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 900);
+    const resp = await fetch(`http://127.0.0.1:${PLUGIN_CHROME_PORT}/json/version`, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    clearTimeout(timer);
+    return !!resp.ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function localTcpPortOpen(host, port, timeoutMs = 700) {
+  const net = require("net");
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { socket.destroy(); } catch (_) {}
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    try { socket.connect(Number(port), host); } catch (_) { finish(false); }
+  });
+}
+
+async function chromeProxyArgs() {
+  // 读取 Windows 系统代理。VPN/Clash 退出后 ProxyEnable 可能仍为 1，
+  // 但 127.0.0.1:7890 已无人监听，Chrome 会把所有网页都报成代理错误。
+  let proxyServer = "";
+  let proxyEnable = 0;
+  if (process.platform === "win32") {
+    try {
+      const out = await new Promise((resolve) => {
+        execFile("reg", [
+          "query",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+          "/v", "ProxyServer",
+        ], { windowsHide: true, timeout: 1500 }, (_err, stdout) => resolve(String(stdout || "")));
+      });
+      const m = out.match(/ProxyServer\s+REG_(?:SZ|EXPAND_SZ)\s+([^\r\n]+)/i);
+      if (m) proxyServer = m[1].trim();
+      const enableOut = await new Promise((resolve) => {
+        execFile("reg", [
+          "query",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+          "/v", "ProxyEnable",
+        ], { windowsHide: true, timeout: 1500 }, (_err, stdout) => resolve(String(stdout || "")));
+      });
+      const em = enableOut.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+      if (em) proxyEnable = parseInt(em[1], 16);
+    } catch (_) {}
+  }
+  if (!proxyEnable || !proxyServer) return [];
+
+  // 形如 127.0.0.1:7890 / http=127.0.0.1:7890;https=...
+  const candidate = proxyServer.split(";").map((x) => x.replace(/^(http|https|socks|socks5)=/i, "")).find(Boolean) || "";
+  const pm = candidate.match(/([a-z0-9.-]+):(\d+)/i);
+  if (!pm) return [];
+  const host = pm[1];
+  const port = pm[2];
+  const reachable = await localTcpPortOpen(host, port);
+  if (reachable) {
+    debugLog(`[dock] system proxy reachable: ${host}:${port}, keep it`);
+    return [];
+  }
+  debugLog(`[dock] system proxy ${host}:${port} is dead, launch Chrome with direct connection`);
+  return ["--no-proxy-server", "--proxy-bypass-list=<-loopback>"];
+}
+
+async function launchControlledChrome() {
+  // 已经在运行就不要再 spawn：否则每点一次/每次自动启动都会多开标签。
+  if (await controlledChromeReady()) return { ok: true, alreadyRunning: true };
+  if (controlledChromeLaunching || Date.now() - controlledChromeLastLaunchAt < 5000) {
+    return { ok: true, starting: true };
+  }
   const candidates = [
     path.join(process.env["PROGRAMFILES"] || "C:\\Program Files", "Google\\Chrome\\Application\\chrome.exe"),
     path.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Google\\Chrome\\Application\\chrome.exe"),
@@ -5321,17 +6506,626 @@ ipcMain.handle("dock-launch-chrome", async () => {
   }
   const profileDir = path.join(app.getPath("userData"), "plugin-chrome-profile");
   try { fs.mkdirSync(profileDir, { recursive: true }); } catch (e) {}
+  controlledChromeLaunching = true;
+  controlledChromeLastLaunchAt = Date.now();
   try {
+    const proxyArgs = await chromeProxyArgs();
     const child = spawn(exe, [
       "--remote-debugging-port=" + PLUGIN_CHROME_PORT,
       `--user-data-dir=${profileDir}`,
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-features=Translate",
+      ...proxyArgs,
+      // Google 在未开 VPN 的网络下无法直连，首启打开可直连的 Bing。
+      "https://www.bing.com/",
     ], { detached: true, stdio: "ignore" });
     child.unref();
-    debugLog(`[dock] launched controlled browser: ${exe}`);
+    debugLog(`[dock] launched controlled browser: ${exe} (port ${PLUGIN_CHROME_PORT}, proxyArgs=${proxyArgs.length})`);
+    // 给浏览器几秒启动时间，期间 dock 的自动重试不会重复拉起。
+    setTimeout(() => { controlledChromeLaunching = false; }, 4000);
     return { ok: true };
   } catch (e) {
+    controlledChromeLaunching = false;
     return { ok: false, error: String(e) };
   }
+}
+
+ipcMain.handle("dock-launch-chrome", async () => launchControlledChrome());
+
+// ============ 受控 Chrome 顶部原生区域（标签栏/地址栏）右键入口 ============
+// 网页 DOM 脚本无法进入 Chrome 自带 UI；由无窗口 PowerShell 低级钩子上报，
+// Electron 显示原生菜单。坐标点击只在用户明确记录/执行步骤时发生。
+let miniNativeHost = null;
+let miniNativeChromePid = 0;
+let miniNativeBuffer = "";
+let miniNativeMenu = null;
+let miniNativeMenuOpen = false;
+let miniExcelLastColumn = null;
+const miniNativeWaiters = new Map();
+let miniNativeSeq = 0;
+
+function miniNativeScriptPath() {
+  // asarUnpack 后位于 app.asar.unpacked/electron；开发环境直接读源码。
+  const unpacked = path.join(process.resourcesPath || "", "app.asar.unpacked", "electron", "mini-native-host.ps1");
+  if (app.isPackaged && fs.existsSync(unpacked)) return unpacked;
+  return path.join(__dirname, "mini-native-host.ps1");
+}
+
+// Excel 单元格换算脚本：右键事件后按屏幕坐标问 Excel 自己在哪一列
+function miniExcelInfoScriptPath() {
+  const unpacked = path.join(process.resourcesPath || "", "app.asar.unpacked", "electron", "excel-cell-info.ps1");
+  if (app.isPackaged && fs.existsSync(unpacked)) return unpacked;
+  return path.join(__dirname, "excel-cell-info.ps1");
+}
+
+function excelCellInfo(x, y, activeOnly) {
+  return new Promise((resolve) => {
+    const script = miniExcelInfoScriptPath();
+    if (!fs.existsSync(script)) return resolve({ ok: false, error: "缺少 Excel 坐标组件" });
+    const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const args = [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", script, "-X", String(x || 0), "-Y", String(y || 0),
+    ];
+    if (activeOnly) args.push("-Active");
+    execFile(powershell, args, { windowsHide: true, timeout: 8000 }, (err, stdout) => {
+      if (err) return resolve({ ok: false, error: err.message });
+      const line = String(stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
+      try { return resolve(JSON.parse(line)); } catch (_) { return resolve({ ok: false, error: "解析 Excel 坐标失败" }); }
+    });
+  });
+}
+
+function stopMiniNativeHost() {
+  closeMiniNativeMenu();
+  const child = miniNativeHost;
+  miniNativeHost = null;
+  miniNativeChromePid = 0;
+  if (!child) return;
+  try { child.stdin.write(JSON.stringify({ cmd: "quit" }) + "\n"); } catch (_) {}
+  setTimeout(() => { try { child.kill(); } catch (_) {} }, 400);
+}
+
+function miniNativeRelativePoint(x, y, ox, oy) {
+  // 保存相对 Chrome 客户区原点的坐标；窗口移动后由 helper 重新换算屏幕坐标。
+  const originX = Number(ox);
+  const originY = Number(oy);
+  if (Number.isFinite(originX) && Number.isFinite(originY)) {
+    return { x, y, rx: Math.round(x - originX), ry: Math.round(y - originY) };
+  }
+  return { x, y };
+}
+
+function sendMiniNativeCommand(cmd, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    if (!miniNativeHost || miniNativeHost.killed) return reject(new Error("原生坐标入口未运行"));
+    const id = `n${++miniNativeSeq}`;
+    const timer = setTimeout(() => {
+      miniNativeWaiters.delete(id);
+      reject(new Error("原生坐标操作超时"));
+    }, timeoutMs);
+    miniNativeWaiters.set(id, { resolve, reject, timer, child: miniNativeHost });
+    try {
+      miniNativeHost.stdin.write(JSON.stringify({ ...cmd, id }) + "\n", "utf8");
+    } catch (e) {
+      clearTimeout(timer);
+      miniNativeWaiters.delete(id);
+      reject(e);
+    }
+  });
+}
+
+// 菜单收起时通知钩子停止键盘轮询，并清掉引用
+function setMiniNativeMenuOpen(open) {
+  miniNativeMenuOpen = !!open;
+  if (open) {
+    try { miniNativeHost?.stdin.write(JSON.stringify({ cmd: "menu-open" }) + "\n", "utf8"); } catch (_) {}
+  } else {
+    try { miniNativeHost?.stdin.write(JSON.stringify({ cmd: "menu-close" }) + "\n", "utf8"); } catch (_) {}
+    miniNativeMenu = null;
+  }
+}
+
+function closeMiniNativeMenu() {
+  const m = miniNativeMenu;
+  if (!m) { setMiniNativeMenuOpen(false); return; }
+  miniNativeMenu = null;
+  try { m.closePopup(); } catch (_) {}
+  setMiniNativeMenuOpen(false);
+}
+
+// 原生菜单的 x/y 在 Windows 上相对“锚点窗口”解释。不能省略 window：
+// Electron 会拿当前聚焦的 dock 当锚点，导致在 Excel 右键时菜单跳到 mini 面板。
+function ensureMiniMenuAnchor() {
+  if (miniMenuAnchor && !miniMenuAnchor.isDestroyed()) return miniMenuAnchor;
+  miniMenuAnchor = new BrowserWindow({
+    width: 1,
+    height: 1,
+    x: 0,
+    y: 0,
+    frame: false,
+    show: false,
+    skipTaskbar: true,
+    focusable: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    transparent: true,
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
+  });
+  miniMenuAnchor.loadURL("data:text/html,<body></body>").catch(() => {});
+  miniMenuAnchor.on("closed", () => { miniMenuAnchor = null; });
+  return miniMenuAnchor;
+}
+
+// 在鼠标位置弹出原生菜单。钩子给物理屏幕坐标，先转 DIP，再减去锚点窗口原点。
+function popupMiniNativeMenu(menu, x, y) {
+  if (!menu) return;
+  closeMiniNativeMenu();
+  miniNativeMenu = menu;
+  const pt = screen.getCursorScreenPoint(); // DIP
+  const hasRawPoint = Number.isFinite(Number(x)) && Number.isFinite(Number(y));
+  let rawPoint;
+  try {
+    rawPoint = hasRawPoint
+      ? { x: Math.round(Number(x)), y: Math.round(Number(y)) }
+      : screen.dipToScreenPoint(pt);
+  } catch (_) {
+    const sf0 = screen.getDisplayNearestPoint(pt).scaleFactor || 1;
+    rawPoint = hasRawPoint
+      ? { x: Math.round(Number(x)), y: Math.round(Number(y)) }
+      : { x: Math.round(pt.x * sf0), y: Math.round(pt.y * sf0) };
+  }
+  let screenDip;
+  try { screenDip = screen.screenToDipPoint(rawPoint); }
+  catch (_) {
+    const sf0 = screen.getDisplayNearestPoint(pt).scaleFactor || 1;
+    screenDip = { x: Math.round(rawPoint.x / sf0), y: Math.round(rawPoint.y / sf0) };
+  }
+  const display = screen.getDisplayNearestPoint(screenDip);
+  const sf = display.scaleFactor || 1;
+  const anchor = ensureMiniMenuAnchor();
+  const ab = anchor.getBounds();
+  const dx = Math.round(screenDip.x - ab.x);
+  const dy = Math.round(screenDip.y - ab.y);
+  debugLog(`[mini-native] popup screen=${screenDip.x},${screenDip.y} dip anchor=${ab.x},${ab.y} relative=${dx},${dy} raw=${rawPoint.x},${rawPoint.y} sf=${sf} items=${menu.items.length}`);
+  menu.on("menu-will-show", () => {
+    debugLog("[mini-native] menu-will-show");
+    // 通知钩子菜单已打开：之后点菜单外任意位置都由钩子收起。
+    if (miniNativeMenu === menu) setMiniNativeMenuOpen(true);
+  });
+  menu.on("menu-will-close", () => {
+    if (miniNativeMenu === menu) {
+      miniNativeMenu = null;
+      setMiniNativeMenuOpen(false);
+    }
+  });
+  // 切到其他应用时收起（前 500ms 忽略，避免菜单自身激活造成的 blur 误关）
+  const openedAt = Date.now();
+  const onBlur = () => {
+    if (Date.now() - openedAt < 500) return;
+    if (miniNativeMenu === menu) closeMiniNativeMenu();
+  };
+  app.on("browser-window-blur", onBlur);
+  menu.on("menu-will-close", () => app.removeListener("browser-window-blur", onBlur));
+  // 使用独立隐藏锚点，不绑定未聚焦的 dock；相对坐标已在上面换算完成，
+  // 系统仍会在靠近屏幕边缘时自动翻转菜单，避免超出工作区。
+  try {
+    menu.popup({ window: anchor, x: dx, y: dy, sourceType: "mouse" });
+    debugLog("[mini-native] popup() returned");
+    if (miniNativeMenu === menu && !miniNativeMenuOpen) setMiniNativeMenuOpen(true);
+  } catch (e) {
+    debugLog(`[mini-native] popup failed: ${e && e.stack || e}`);
+    try { menu.popup({ window: anchor }); } catch (e2) { debugLog(`[mini-native] popup fallback failed: ${e2 && e2.message}`); }
+    if (miniNativeMenu === menu && !miniNativeMenuOpen) setMiniNativeMenuOpen(true);
+  }
+}
+
+async function findControlledChromeBrowserPid() {
+  try {
+    const resp = await fetch(`http://127.0.0.1:${PLUGIN_CHROME_PORT}/json/version`, {
+      signal: AbortSignal.timeout(1200),
+      cache: "no-store",
+    });
+    if (!resp.ok) return 0;
+    const info = await resp.json();
+    const wsUrl = String(info.webSocketDebuggerUrl || "");
+    if (!wsUrl) return 0;
+    return await new Promise((resolve) => {
+      let done = false;
+      const finish = (pid) => { if (done) return; done = true; try { ws.close(); } catch (_) {} resolve(pid || 0); };
+      const timer = setTimeout(() => finish(0), 2500);
+      let ws;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.addEventListener("error", () => { clearTimeout(timer); finish(0); });
+        ws.addEventListener("open", () => ws.send(JSON.stringify({ id: 1, method: "SystemInfo.getProcessInfo" })));
+        ws.addEventListener("message", (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.id !== 1) return;
+            clearTimeout(timer);
+            const procs = msg.result?.processInfo || [];
+            const browser = procs.find((p) => p.type === "browser");
+            finish(Number(browser?.id) || 0);
+          } catch (_) { finish(0); }
+        });
+      } catch (_) { clearTimeout(timer); finish(0); }
+    });
+  } catch (_) { return 0; }
+}
+
+async function ensureMiniNativeHost() {
+  if (process.platform !== "win32") return { ok: false, unsupported: true };
+  const pid = await findControlledChromeBrowserPid();
+  // 没有受控 Chrome 也要跑：Excel 里的右键菜单不依赖 Chrome，-ChromePid 0 表示跳过头顶区域判定
+  if (miniNativeHost && miniNativeChromePid === pid) return { ok: true, running: true, started: false };
+  stopMiniNativeHost();
+  const script = miniNativeScriptPath();
+  if (!fs.existsSync(script)) return { ok: false, error: "缺少原生坐标组件" };
+  const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const child = spawn(powershell, [
+    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    "-File", script, "-ChromePid", String(pid || 0), "-CdpPort", String(PLUGIN_CHROME_PORT),
+    "-MainPid", String(process.pid),
+  ], {
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  miniNativeHost = child;
+  miniNativeChromePid = pid;
+  miniNativeBuffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", async (chunk) => {
+    miniNativeBuffer += chunk;
+    let idx;
+    while ((idx = miniNativeBuffer.indexOf("\n")) >= 0) {
+      const line = miniNativeBuffer.slice(0, idx).trim();
+      miniNativeBuffer = miniNativeBuffer.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch (_) { continue; }
+      if (msg.kind === "excel-active") {
+        // 钩子已在常驻进程内取到工作簿信息，无需再启动 PowerShell
+        const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : null;
+        if (!win) continue;
+        win.webContents.send("mini-excel-active", {
+          file: msg.file || "",
+          name: msg.name || "",
+          sheet: msg.sheet || "",
+        });
+        continue;
+      }
+      if (msg.kind === "menu-close") {
+        // 钩子检测到点击别处 / 打字：立即收起菜单
+        debugLog(`[mini-native] menu-close from hook reason=${msg.reason || ""}`);
+        closeMiniNativeMenu();
+        continue;
+      }
+      if (msg.kind === "excel-menu") {
+        debugLog(`[mini-native] excel-menu received ok=${msg.ok} col=${msg.col} comMs=${msg.comMs}`);
+        const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : null;
+        if (!win) { debugLog("[mini-native] excel-menu ignored: no dock window"); continue; }
+        const info = {
+          ok: String(msg.ok) === "1" || msg.ok === true,
+          col: msg.col || "",
+          colName: msg.colName || "",
+          sheet: msg.sheet || "",
+          file: msg.file || "",
+          name: msg.name || "",
+          row: Number(msg.row) || 0,
+        };
+        const menu = new Menu();
+        const px = Number(msg.x), py = Number(msg.y);
+        if (info.ok) {
+          const previousColumn = miniExcelLastColumn && miniExcelLastColumn.col !== info.col &&
+            (!miniExcelLastColumn.sheet || !info.sheet || miniExcelLastColumn.sheet === info.sheet) &&
+            (!miniExcelLastColumn.file || !info.file || miniExcelLastColumn.file === info.file) &&
+            (!miniExcelLastColumn.name || !info.name || miniExcelLastColumn.name === info.name)
+            ? miniExcelLastColumn : null;
+          miniExcelLastColumn = { ...info };
+          menu.append(new MenuItem({
+            label: "Excel 列 " + info.col + (info.colName ? "（" + info.colName + "）" : "") + (info.sheet ? " · " + info.sheet : ""),
+            enabled: false,
+            toolTip: "Ctrl + 右键 = Excel 原生菜单",
+          }));
+          let sources = { web: [], cols: [] };
+          try {
+            const r = await win.webContents.executeJavaScript(
+              "({web: (window.__cinsideMiniPickedEls || []), cols: (window.__cinsideMiniExcelCols || [])})"
+            );
+            if (r && typeof r === "object") sources = {
+              web: Array.isArray(r.web) ? r.web.slice(0, 30) : [],
+              cols: Array.isArray(r.cols) ? r.cols.slice(0, 30) : [],
+            };
+          } catch (_) {}
+          const basePayload = () => ({
+            col: info.col || "",
+            colName: info.colName || "",
+            sheet: info.sheet || "",
+            file: info.file || "",
+            name: info.name || "",
+            row: info.row || 0,
+          });
+          const send = (action, extra) => () => {
+            if (!win || win.isDestroyed()) return;
+            win.webContents.send("mini-excel-action", {
+              action, ...basePayload(), ...(extra || {}),
+            });
+          };
+          const webLabel = (el) => String(el.label || el.selector || "网页元素").slice(0, 42);
+          const colLabel = (c) => "列 " + c.col + (c.name ? " · " + String(c.name).slice(0, 28) : " · 未命名");
+          const addWebItems = (submenu, action) => {
+            if (!sources.web.length) {
+              submenu.append(new MenuItem({ label: "还没有可用的网页元素", enabled: false }));
+              submenu.append(new MenuItem({ label: "先在网页右键「选中此元素」", enabled: false }));
+              return;
+            }
+            sources.web.forEach((el) => {
+              submenu.append(new MenuItem({
+                label: (el.recent ? "最近 · " : "") + webLabel(el),
+                click: send(action, { webEl: el }),
+              }));
+            });
+          };
+          const addColumnItems = (submenu, action) => {
+            const others = sources.cols.filter((c) => c.col && c.col !== info.col);
+            if (!others.length) {
+              submenu.append(new MenuItem({ label: "还没有其他可用列", enabled: false }));
+              return;
+            }
+            others.forEach((c) => {
+              submenu.append(new MenuItem({ label: colLabel(c), click: send(action, { targetCol: c }) }));
+            });
+          };
+
+          // 写入此列 = 网页元素 → 当前 Excel 列；悬停直接选择来源。
+          const writeMenu = new Menu();
+          addWebItems(writeMenu, "extract");
+          menu.append(new MenuItem({ label: "写入此列", submenu: writeMenu }));
+
+          // 提取此列 = 选定当前 Excel 列（供网页输入框的「EXCEL」子菜单使用），本身不展开子菜单。
+          menu.append(new MenuItem({ label: "提取此列", click: send("entry") }));
+
+          // 审查：当前列可与另一 Excel 列对比，也可与之前选中的网页元素对比。
+          const checkMenu = new Menu();
+          if (previousColumn) {
+            checkMenu.append(new MenuItem({
+              label: "与上次右键的列 " + previousColumn.col + (previousColumn.colName ? " · " + previousColumn.colName : "") + " 对比",
+              click: send("check-excel", { targetCol: { col: previousColumn.col, name: previousColumn.colName || "" } }),
+            }));
+            checkMenu.append(new MenuItem({ type: "separator" }));
+          }
+          const checkWeb = new Menu();
+          addWebItems(checkWeb, "check-web");
+          checkMenu.append(new MenuItem({ label: "网页元素", submenu: checkWeb }));
+          const checkExcel = new Menu();
+          addColumnItems(checkExcel, "check-excel");
+          checkMenu.append(new MenuItem({ label: "另一 Excel 列", submenu: checkExcel }));
+          menu.append(new MenuItem({ label: "审查对比", submenu: checkMenu }));
+        } else {
+          // 取不到光标列（Excel 正忙/COM 不可用）：列出现有工作簿的列名兜底
+          menu.append(new MenuItem({ label: "CINSIDEmini · 选择 Excel 列", enabled: false }));
+          let cols = [];
+          try {
+            const r = await win.webContents.executeJavaScript("(window.__cinsideMiniExcelCols || [])");
+            cols = Array.isArray(r) ? r.slice(0, 12) : [];
+          } catch (_) {}
+          const sendCol = (c, action) => () => {
+            if (!win || win.isDestroyed()) return;
+            win.webContents.send("mini-excel-action", {
+              action, col: c.col, colName: c.name || "", sheet: "", file: "", row: 0,
+            });
+          };
+          if (!cols.length) {
+            menu.append(new MenuItem({ label: "未取到列 · 请先在文件页选择 Excel", enabled: false }));
+          } else {
+            cols.forEach((c) => {
+              menu.append(new MenuItem({ label: "列 " + c.col + (c.name ? " · " + c.name : "") + " → 提取", click: sendCol(c, "extract") }));
+            });
+          }
+        }
+        // 底部不再放整行快捷键提示（系统菜单字号过大）；提示移到列标题的悬停说明。
+        // COM 取列在常驻进程内只需 10~30ms；延迟 120ms 仅用于避开同一次右键的输入队列。
+        setTimeout(() => {
+          if (win.isDestroyed()) return;
+          popupMiniNativeMenu(menu, px, py);
+        }, 120);
+        continue;
+      }
+      if (msg.kind === "native-menu") {
+        const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : null;
+        if (!win) continue;
+        const menu = new Menu();
+        menu.append(new MenuItem({ label: "CINSIDEmini · Chrome 顶部区域", enabled: false }));
+        menu.append(new MenuItem({
+          label: "点击并记录",
+          click: async () => {
+            const point = miniNativeRelativePoint(Number(msg.x), Number(msg.y), msg.ox, msg.oy);
+            win.webContents.send("mini-native-action", { action: "click", ...point });
+          },
+        }));
+        menu.append(new MenuItem({
+          label: "输入并记录",
+          click: async () => {
+            const point = miniNativeRelativePoint(Number(msg.x), Number(msg.y), msg.ox, msg.oy);
+            win.webContents.send("mini-native-action", { action: "input", ...point });
+          },
+        }));
+        menu.append(new MenuItem({ type: "separator" }));
+        menu.append(new MenuItem({ label: "取消" }));
+        popupMiniNativeMenu(menu, Number(msg.x), Number(msg.y));
+      } else if ((msg.kind === "clicked" || msg.kind === "typed" || msg.kind === "focused" || msg.kind === "excel-result") && msg.id && miniNativeWaiters.has(msg.id)) {
+        const w = miniNativeWaiters.get(msg.id);
+        clearTimeout(w.timer);
+        miniNativeWaiters.delete(msg.id);
+        if (msg.kind === "focused") w.resolve({ ok: true, focused: msg.extra === "1" });
+        else if (msg.kind === "excel-result") {
+          w.resolve({
+            ok: String(msg.ok) === "1",
+            value: msg.value || "",
+            error: msg.error || "",
+            row: Number(msg.row) || 0,
+            col: msg.col || "",
+          });
+        } else w.resolve({ ok: true });
+      } else if (msg.kind === "excel-data" && msg.id && miniNativeWaiters.has(msg.id)) {
+        const w = miniNativeWaiters.get(msg.id);
+        clearTimeout(w.timer);
+        miniNativeWaiters.delete(msg.id);
+        w.resolve(msg.data || { ok: false, error: "读取 Excel 数据失败" });
+      } else if (msg.kind === "error") {
+        debugLog(`[mini-native] ${msg.error || "unknown error"}`);
+      }
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (s) => { if (String(s).trim()) debugLog(`[mini-native] stderr: ${String(s).trim().slice(0, 500)}`); });
+  child.on("exit", (code) => {
+    debugLog(`[mini-native] host exited code=${code}`);
+    if (miniNativeHost === child) { miniNativeHost = null; miniNativeChromePid = 0; }
+    for (const [id, w] of miniNativeWaiters) {
+      if (w.child !== child) continue;
+      clearTimeout(w.timer);
+      miniNativeWaiters.delete(id);
+      w.reject(new Error("原生坐标入口已退出"));
+    }
+  });
+  return { ok: true, pid, started: true };
+}
+
+ipcMain.handle("mini-native-status", async () => {
+  // 钩子启动时会自行上报当前活动 Excel，不需要主进程再查询
+  const r = await ensureMiniNativeHost();
+  return { ...r, running: !!miniNativeHost };
+});
+
+ipcMain.handle("mini-native-click", async (_event, payload) => {
+  const x = Math.round(Number(payload?.x));
+  const y = Math.round(Number(payload?.y));
+  const rx = payload?.rx == null ? null : Math.round(Number(payload.rx));
+  const ry = payload?.ry == null ? null : Math.round(Number(payload.ry));
+  const hasRelative = rx != null && ry != null && Number.isFinite(rx) && Number.isFinite(ry);
+  const validAbsolute = Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 20000 && Math.abs(y) <= 20000;
+  const validRelative = hasRelative && Math.abs(rx) <= 20000 && Math.abs(ry) <= 20000;
+  if (!validAbsolute && !validRelative) return { ok: false, error: "坐标无效" };
+  const ready = await ensureMiniNativeHost();
+  if (!ready.ok) return ready;
+  try {
+    const cmd = { cmd: "click", x: validAbsolute ? x : 0, y: validAbsolute ? y : 0 };
+    if (validRelative) Object.assign(cmd, { rx, ry });
+    return await sendMiniNativeCommand(cmd);
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
+ipcMain.handle("mini-native-type", async (_event, payload) => {
+  const text = String(payload?.text ?? "");
+  if (text.length > 10000) return { ok: false, error: "输入内容过长" };
+  const ready = await ensureMiniNativeHost();
+  if (!ready.ok) return ready;
+  try { return await sendMiniNativeCommand({ cmd: "type", text }); }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+
+// ===== 直接读写当前打开的 Excel（COM，经常驻钩子）=====
+// 与后端 openpyxl 的区别：未保存的新工作簿也能用，且写入立即显示在 Excel 里。
+ipcMain.handle("mini-excel-com", async (_event, payload) => {
+  const op = String(payload?.op || "");
+  if (!["read", "write", "data"].includes(op)) return { ok: false, error: "未知 Excel 操作" };
+  const ready = await ensureMiniNativeHost();
+  if (!ready.ok) return ready;
+  const cmd = op === "read" ? "excel-read" : op === "write" ? "excel-write" : "excel-data";
+  try {
+    return await sendMiniNativeCommand({
+      cmd,
+      path: String(payload?.path || ""),
+      sheet: String(payload?.sheet || ""),
+      col: String(payload?.col || ""),
+      row: Math.round(Number(payload?.row) || 0),
+      value: payload?.value == null ? "" : String(payload.value),
+      limit: Math.round(Number(payload?.limit) || 300),
+    }, 20000);
+  } catch (e) {
+    return { ok: false, error: e.message, unavailable: true };
+  }
+});
+
+// 把受控 Chrome 窗口提到系统最上层。
+// Page.bringToFront 只切 Chrome 内部标签，Chrome 不在前台时 Windows 前台锁会拦下
+// 它的 SetForegroundWindow；改由处于前台的 Electron 进程经原生入口代为置前。
+ipcMain.handle("mini-focus-chrome", async (_event, payload) => {
+  if (process.platform !== "win32") return { ok: false, focused: false, unsupported: true };
+  const title = String(payload?.title || "").slice(0, 200);
+  const ready = await ensureMiniNativeHost();
+  if (!ready.ok) return { ok: false, focused: false, error: ready.error || "原生窗口入口不可用" };
+  try {
+    const res = await sendMiniNativeCommand({ cmd: "focus", title });
+    debugLog(`[mini-focus-chrome] title=${title.slice(0, 60)} foregroundConfirmed=${!!res.focused}`);
+    return { ok: true, focused: !!res.focused };
+  } catch (e) {
+    debugLog(`[mini-focus] failed: ${e && e.message ? e.message : e}`);
+    return { ok: false, focused: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle("mini-focus-excel", async () => {
+  if (process.platform !== "win32") return { ok: false, focused: false, unsupported: true };
+  const ready = await ensureMiniNativeHost();
+  if (!ready.ok) return { ok: false, focused: false, error: ready.error || "原生窗口入口不可用" };
+  try {
+    const res = await sendMiniNativeCommand({ cmd: "focus-excel" });
+    debugLog(`[mini-focus-excel] foregroundConfirmed=${!!res.focused}`);
+    return { ok: true, focused: !!res.focused };
+  } catch (e) {
+    return { ok: false, focused: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+app.on("before-quit", () => { try { stopMiniNativeHost(); } catch (_) {} });
+
+// CINSIDEmini：原生文件选择框（选站外 Excel 文件）
+ipcMain.handle("mini-pick-excel", async () => {
+  const { dialog } = require("electron");
+  const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : undefined;
+  const result = await dialog.showOpenDialog(win, {
+    title: "选择站外 Excel 文件",
+    filters: [
+      { name: "Excel / CSV", extensions: ["xlsx", "xlsm", "csv"] },
+    ],
+    properties: ["openFile"],
+  });
+  if (result.canceled || !result.filePaths || !result.filePaths.length) {
+    return { ok: false, canceled: true };
+  }
+  return { ok: true, path: result.filePaths[0] };
+});
+
+// CINSIDEmini：用系统默认程序打开文件（执行页里点 Excel 条目 → 打开 Excel 窗口）
+ipcMain.handle("mini-open-file", async (_e, payload) => {
+  const target = String((payload && payload.path) || "");
+  if (!target) return { ok: false, error: "路径为空" };
+  try {
+    if (!fs.existsSync(target)) return { ok: false, error: "文件不存在" };
+    const err = await shell.openPath(target);
+    if (err) return { ok: false, error: err };
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : String(e) };
+  }
+});
+
+// CINSIDEmini：选择「文件页」的素材目录（按关键词找 PDF/JPG/PNG/Word）
+ipcMain.handle("mini-pick-folder", async () => {
+  const { dialog } = require("electron");
+  const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : undefined;
+  const result = await dialog.showOpenDialog(win, {
+    title: "选择文件目录",
+    properties: ["openDirectory"],
+  });
+  if (result.canceled || !result.filePaths || !result.filePaths.length) {
+    return { ok: false, canceled: true };
+  }
+  return { ok: true, path: result.filePaths[0] };
 });

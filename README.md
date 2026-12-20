@@ -14,11 +14,12 @@
 
 ## 发布
 
-打 `v*` tag 推送后，GitHub Actions 会构建 Windows x64 与 macOS arm64/x64 安装包，
-并自动创建对应的 GitHub Release：
+打 `v*` tag 推送后，GitHub Actions 会构建 Windows x64 安装包，
+并自动创建对应的 GitHub Release（macOS 版已停止随 tag 更新；
+如需构建，可在 Actions 里手动触发 `Build macOS & Windows` 并勾选 `build_mac`）：
 
 ```bash
-git tag v0.8.6
+git tag v0.9.3
 git push origin main --tags
 ```
 

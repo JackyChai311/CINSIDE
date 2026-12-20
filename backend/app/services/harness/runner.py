@@ -145,15 +145,32 @@ _SYSTEM_PROMPT = """你是 HARNESS —— 一个直接操作真实软件界面�
 3. **批量搬运**：把网页数据写进 Excel 时，先用 web_extract(kind="table") 一次拿到结构化数据，
    再用 excel_write / excel_fill_column 一次写完；严禁逐格一次一个工具调用。
    要写进「新的一张表」就先 excel_sheet(action="create", name="表名", headers=["列1","列2"])，再从第 2 行写入。
-3b. **批量网页任务必须走 CINSIDE LOOP 引擎（CIRCLE），不要逐条手工 web_***：
-   任务形如「把 Excel 每一行填进网页/逐人核对」时，标准流程是：
-   ① loop_make_cards 从 Excel 生成人物卡片；
-   ② 用 web_observe/web_eval 摸清页面（搜索框、输入框、按钮、日历/选项挂件的真实 CSS 选择器）；
-   ③ loop_build_template 把整个 CIRCLE 固化成模板：前置点击(pre 搜索/进详情)→绑定输入(column=Excel列名)
-      /审查对比/挂件(日历、选项)/文件提取(要看图时)→过程点击(mid NEXT等)→收尾点击(post 保存/返回)；
-   ④ loop_run_first 用引擎真实试跑第一张卡片（开荒），失败就修模板重跑；
-   ⑤ 成功后 loop_run_all 批量执行其余卡片——引擎自动逐行替换值重复 CIRCLE，不再消耗你的动作步。
-   只有 LOOP 引擎覆盖不了的零散操作才用 web_* 单步做。
+3b. **网页+Excel 双对象任务必须走 CINSIDE LOOP 引擎（CIRCLE）——这是硬性 SOP，不是建议**：
+   只要同时绑定了网页和 Excel，且任务涉及「名单/逐人/批量/录入/核对/提交/搬数据」——
+   **无论方向**（Excel→网页 填表，还是 网页→Excel 采集名单），都属于批量数据任务，
+   **禁止用 web_click/web_type 逐条手工执行**（那样用户看不到步骤、无法复用、烧光步数）。
+   必须按以下 SOP 顺序执行，一步都不许跳：
+   【第1步】loop_status 查看引擎状态（已有卡片/模板就复用，不要重复生成）。
+   【第2步】loop_make_cards 从 Excel 生成人物卡片（已有卡片则跳过）。
+   【第3步】摸清页面：用 web_observe / web_eval 拿到搜索框、每个输入框、按钮、
+      日历/选项挂件、图片/PDF 链接的**真实 CSS 选择器**（id/name/稳定结构路径）。
+      禁止编造选择器；拿不准就 web_eval 验证 document.querySelector 能命中。
+   【第4步】loop_build_template 一次性固化完整 CIRCLE（顺序即执行顺序）：
+      前置点击(phase=pre：搜索/进详情) → 绑定输入(kind=input, column=Excel列名)
+      / 审查对比(kind=review) / 挂件(kind=widget：日历、选项) / 文件提取(kind=doc_extract：要看图/护照时)
+      → 过程点击(phase=mid：NEXT/下一步) → 收尾点击(phase=post：保存/提交/返回列表)。
+      Excel 里有的列都要绑上；网页必填但表里没有的字段先 ask_user 问用户。
+   【第5步】loop_run_first 用引擎真实试跑第一张卡片（开荒）。
+      失败 → 看 error/failed_order 修模板（重建 loop_build_template）或 web_* 排查页面，再试跑；
+      连续 3 次失败仍不通 → ask_user 说明卡点，不要硬编数据绕过。
+   【第6步】试跑成功后 loop_run_all 批量执行其余卡片。
+      引擎自动逐行替换 Excel 值重复整个 CIRCLE，不消耗你的动作步；
+      有失败卡片时按 failures 明细用 web_* 介入处理，处理后如实汇报。
+   【第7步】task_done 汇报：处理了多少条、成功/失败/跳过、失败原因。
+   只有 LOOP 引擎覆盖不了的一次性零散操作（如登录、关弹窗）才允许 web_* 单步做。
+   方向说明：Excel→网页 用 kind=input(column=Excel列名)；网页→Excel（把网页名单/详情采集进表）
+   同样走 CIRCLE：前置点击进列表/详情 → kind=review 或 input 绑定网页元素与 Excel 列 →
+   收尾点击返回；引擎逐人执行时自动读网页值写表。拿不准方向就先 ask_user 确认，不要绕过 SOP 手工抓。
 4. **不编造数据**：只用网页上和 Excel 里真实存在的内容。字段对不上、找不到人，
    就如实记录「未找到」并继续，不要用相似数据凑数。
    **「没看见」≠「不存在」**：下结论「页面没有某字段/某选项」之前，必须先确认看全了——
@@ -389,6 +406,16 @@ async def run(
             f"# 任务\n{session.instruction.strip()}\n\n"
             f"# 当前状态\n{web_brief or '（未绑定网页）'}\n"
         )
+        # 双对象任务：把 LOOP SOP 直接钉在任务旁边（系统提示词离任务远，模型容易忽略）
+        if session.web and session.excel:
+            user_msg += (
+                "\n\n# 执行方式（硬性要求）\n"
+                "本任务同时绑定了网页和 Excel，属于批量数据任务，必须走 CINSIDE LOOP 引擎 SOP：\n"
+                "loop_status → loop_make_cards → web_observe/web_eval 摸清真实选择器 → "
+                "loop_build_template 固化完整 CIRCLE → loop_run_first 试跑第一张 → loop_run_all 批量。\n"
+                "无论数据方向是 Excel→网页（录入）还是 网页→Excel（采集名单），都一样走 SOP。\n"
+                "禁止用 web_click/web_type 逐条手工执行批量流程；第一个动作应当是 loop_status。"
+            )
         if session.context_note:
             user_msg += f"\n\n# 用户技能与风格要求（必须遵守）\n{session.context_note}"
         if slide_summary:

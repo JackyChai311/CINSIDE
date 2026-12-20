@@ -1,0 +1,77 @@
+# CINSIDEmini 独立打包配置
+# 用法：electron-builder --config electron-builder.mini.yml --win portable --publish never
+# 与主程序 CINSIDE 分开：独立 productName / 安装目录 / 快捷方式名，可单独下载分发。
+appId: com.cinside.mini
+productName: CINSIDEmini
+directories:
+  output: ../dist-electron-mini
+  buildResources: assets
+files:
+  - dist/**/*
+  - electron/**/*
+  - ../assets/**/*
+asarUnpack:
+  - electron/mini-native-host.ps1
+  - electron/excel-cell-info.ps1
+extraFiles:
+  # mini 形态标记：主进程启动时检测到它即默认以 CINSIDEmini 形态运行
+  - from: electron/mini.flag
+    to: mini.flag
+extraResources:
+  - from: ../assets
+    to: assets
+    filter:
+      - app-icon.ico
+      - app-icon.png
+      - app-icon.svg
+      - app-icon-dark.svg
+  # mini 只带「网页任务 + Excel 取写」的轻量后端（由 cinside-backend-mini.spec 产出），
+  # 不是主程序那份 400MB+ 的全量后端
+  - from: ../backend/dist-mini/cinside-backend-mini
+    to: backend
+    filter:
+      - "**/*"
+  - from: ../mock-university
+    to: mock-university
+    filter:
+      - "**/*"
+  - from: ../demo-pages
+    to: demo-pages
+    filter:
+      - "**/*"
+  - from: ../samples
+    to: samples
+    filter:
+      - "**/*"
+  - from: node_modules/@officecli/officecli/vendor
+    to: officecli
+    filter:
+      - "**/*"
+win:
+  icon: ../assets/app-icon.ico
+  target:
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CINSIDEmini
+  installerIcon: ../assets/app-icon.ico
+  uninstallerIcon: ../assets/app-icon.ico
+  installerHeaderIcon: ../assets/app-icon.ico
+  deleteAppDataOnUninstall: false
+mac:
+  category: public.app-category.productivity
+  icon: ../assets/app-icon.icns
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: ../assets/entitlements.mac.plist
+  entitlementsInherit: ../assets/entitlements.mac.plist

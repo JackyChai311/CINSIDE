@@ -846,38 +846,6 @@ export interface DocExtractState {
 
 // ============ 外挂插件（体外循环） ============
 
-/** 外部 Chrome 标签页（提取源或操作页） */
-export interface PluginTabInfo {
-  id: string;
-  title: string;
-  url: string;
-}
-
-/** 插件运行状态（GET /api/plugin/status） */
-export interface PluginStatus {
-  running: boolean;
-  cdp_url: string;
-  sources: PluginTabInfo[];
-  target: PluginTabInfo | null;
-  interval: number;
-  records_count: number;
-  last_error: string | null;
-  llm_configured: boolean;
-  current_action: string;
-}
-
-/** 一条外挂循环记录 */
-export interface PluginRecord {
-  id: string;
-  time: string;
-  source: { title: string; url: string };
-  fields: Record<string, string>;
-  filled: Record<string, string>;
-  missing: string[];
-  status: "success" | "partial" | "failed";
-  log: string[];
-  error: string | null;
-}
 
 // 字段中文名映射，UI 用
 export const FIELD_LABELS: Record<string, string> = {

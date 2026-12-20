@@ -273,7 +273,7 @@ import BreakpointDialog from "./components/BreakpointDialog";
 import SaveSkillDialog from "./components/SaveSkillDialog";
 import CredentialsPanel from "./components/CredentialsPanel";
 import DocLocalExtractConfig from "./components/DocLocalExtractConfig";
-import { saveSkill, getSkillById, loadSkills, frameAlignedTemplate } from "./lib/skills";
+import { saveSkill, getSkillById, loadSkills, importSkill, frameAlignedTemplate } from "./lib/skills";
 import { registerLoopBridge, handleLoopBridgeCall } from "./lib/harnessLoopBridge";
 import { getBlockRules, addBlockRule, removeBlockRule, getHost, type BlockRule, SIDEBAR_AUTO_SELECTORS, getSidebarAutoCollapse, setSidebarAutoCollapse } from "./lib/blockRules";
 import { getAllCredentials, addCredential, removeCredential, type Credential } from "./lib/credentials";
@@ -1373,7 +1373,13 @@ export default function App() {
   const [loadingRecords, setLoadingRecords] = useState(false);
   const [backendReady, setBackendReady] = useState(!window.electronAPI);
   // 任务类型：select=选择页，web=网页任务，ppt=幻灯片任务，cowork=协作任务
-  const [taskType, setTaskType] = useState<"select" | "web" | "ppt" | "cowork">("select");
+  // CINSIDEmini 独立入口（?mini=1 / --cinside-mini）：跳过选择页，直接进网页任务界面
+  const [taskType, setTaskType] = useState<"select" | "web" | "ppt" | "cowork">(() => {
+    try {
+      if (new URLSearchParams(window.location.search).get("mini") === "1") return "web";
+    } catch {}
+    return "select";
+  });
   const taskTypeRef = useRef(taskType);
   taskTypeRef.current = taskType;
   const switchTaskType = useCallback((t: "select" | "web" | "ppt" | "cowork") => {
@@ -1428,8 +1434,16 @@ export default function App() {
   const browserRightDetachedRef = useRef(false);
   browserLeftDetachedRef.current = browserLeftDetached;
   browserRightDetachedRef.current = browserRightDetached;
-  // 聚焦下方：激活时隐藏上方两个 BrowserPane，下方审查面板三列铺满整屏
-  const [focusBottomMode, setFocusBottomMode] = useState(false);
+  // 聚焦下方：激活时隐藏上方两个 BrowserPane，下方审查面板三列铺满整屏。
+  // CINSIDEmini 独立入口，或原版上次已开启 mini 模式时，默认进入聚焦布局。
+  const [focusBottomMode, setFocusBottomMode] = useState<boolean>(() => {
+    try {
+      if (new URLSearchParams(window.location.search).get("mini") === "1") return true;
+      return localStorage.getItem("cinside-mini-mode") === "1";
+    } catch {
+      return false;
+    }
+  });
   // Excel 视图脱离
   const [excelDetached, setExcelDetached] = useState(false);
   // ---------- HARNESS：入口是「桌面派单」，执行时用浮窗看步骤 ----------
@@ -2491,6 +2505,31 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
   // ref 镜像：右键选列等异步回调读取最新阶段，避免闭包陷阱
   const teachingPhaseRef = useRef(teachingPhase);
   teachingPhaseRef.current = teachingPhase;
+  // ============ CINSIDEmini ============
+  // 开启后无需进入任何设置模式：右键网页输入框/按钮直接弹菜单选「点击/输入/选中」；
+  // Excel 表头右键追加「选中此列为 LOOP 变量」。持久化到 localStorage。
+  const [miniMode, setMiniMode] = useState<boolean>(() => {
+    try {
+      // CINSIDEmini 独立入口（桌面快捷方式）：主进程注入 ?mini=1 时强制默认开启，
+      // 优先级高于 localStorage（用户此前可能手动关过开关）
+      if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("mini") === "1") return true;
+      return localStorage.getItem("cinside-mini-mode") === "1";
+    } catch { return false; }
+  });
+  // CINSIDEmini 入口标记：?mini=1 或主进程 second-instance 切换（用于标题栏 mini 标识）
+  const [miniEntry, setMiniEntry] = useState<boolean>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get("mini") === "1";
+    } catch { return false; }
+  });
+  const miniModeRef = useRef(miniMode);
+  miniModeRef.current = miniMode;
+  // 独立 CINSIDEmini（?mini=1）始终是精简布局；原版 CINSIDE 只有 miniMode 开启时才精简。
+  const miniStandalone = miniEntry;
+  const miniLayoutLocked = miniStandalone || miniMode;
+  const miniLockedTip = (feature: string) => miniStandalone
+    ? `独立 CINSIDEmini 不支持${feature}`
+    : `CINSIDEmini 模式下${feature}不可用；关闭 mini 后恢复`;
   // 已保存的流程模板（教学完成后生成）
   const [workflowTemplate, setWorkflowTemplate] = useState<WorkflowTemplate | null>(null);
   // ref 始终持有最新的 workflowTemplate，避免 setState 异步导致的读取旧值
@@ -2604,17 +2643,102 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
 
   // ============ 外挂插件：屏幕边缘悬浮条（AI 体外循环） ============
   const [dockOpen, setDockOpen] = useState(false);
+  // exitSelectMode 在后面定义；通过 ref 调用，避免在初始化的 useCallback 依赖中提前读取。
+  const exitSelectModeRef = useRef<() => void>(() => {});
+  const leaveMiniSelectMode = () => { try { exitSelectModeRef.current(); } catch {} };
   useEffect(() => {
-    window.electronAPI?.dockIsOpen?.().then(setDockOpen).catch(() => {});
-    return window.electronAPI?.onDockState?.((d) => setDockOpen(!!d.open));
-  }, []);
+    let disposed = false;
+    window.electronAPI?.dockIsOpen?.().then((open) => {
+      if (!disposed) setDockOpen(!!open);
+    }).catch(() => {});
+    const off = window.electronAPI?.onDockState?.((d) => {
+      const open = !!d.open;
+      setDockOpen(open);
+      // dock 右上角 × / 托盘关闭也走这里：原版同步退出 mini，恢复所有限制。
+      if (!open && !miniStandalone) {
+        setMiniMode(false);
+        if (selectModeRef.current) leaveMiniSelectMode();
+      }
+    });
+    return () => {
+      disposed = true;
+      off?.();
+    };
+    // miniStandalone / selectMode 只用于读取当前形态；避免每次选择模式变化重复订阅。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [miniStandalone]);
   const toggleDock = useCallback(async () => {
     try {
+      // 原版 mini 模式可能由上次会话记住，但 dock 已关闭：第二键此时负责退出 mini，
+      // 而不是重新打开侧边栏。独立 mini 始终执行“打开/关闭侧边栏”。
+      if (!miniStandalone && miniModeRef.current && !dockOpen) {
+        setMiniMode(false);
+        if (selectMode) leaveMiniSelectMode();
+        return;
+      }
       const r = await window.electronAPI?.dockToggle?.();
-      if (r) setDockOpen(!!r.open);
+      if (r) {
+        setDockOpen(!!r.open);
+        if (r.open) {
+          // 第二键统一承担 mini 开关：打开侧边栏时同步开启右键武装并聚焦下方。
+          if (selectMode) leaveMiniSelectMode();
+          setMiniMode(true);
+          setBottomPanelOpen(true);
+          setFocusBottomMode(true);
+        } else if (!miniStandalone) {
+          // 原版关闭 mini 后恢复被禁用的布局按钮；独立 mini 不存在“退出精简模式”。
+          setMiniMode(false);
+          if (selectMode) leaveMiniSelectMode();
+        }
+      }
     } catch {
       /* 非 Electron 环境忽略 */
     }
+  }, [miniStandalone, dockOpen, selectMode]);
+
+  // mini 导入的 LOOP 卡片与主程序 localStorage 不互通，由主进程转发到这里。
+  useEffect(() => {
+    // forceMini 进程里也有一个加载 ?mini=1 的隐藏主界面；它使用独立 userData，
+    // 绝不能把共享收件箱里的卡片提前 ack 到 mini 自己的 localStorage。
+    if (new URLSearchParams(window.location.search).get("mini") === "1") return;
+    const acceptSkill = (tpl: WorkflowTemplate) => {
+      if (!tpl || !tpl.id) return;
+      try {
+        importSkill(tpl);
+        setSkillVersion((v) => v + 1);
+        void window.electronAPI?.miniSkillAck?.([tpl.id]);
+      } catch (e) {
+        console.error("[mini-skill] 写入卡片库失败", e);
+      }
+    };
+    const off = window.electronAPI?.onMiniSkillImported?.(acceptSkill);
+    const onLegacyInject = () => setSkillVersion((v) => v + 1);
+    window.addEventListener("cinside-mini-skills-changed", onLegacyInject);
+    // mini 修改了账号/收藏：重新读取 localStorage 并刷新对应状态
+    const onMiniData = (ev: Event) => {
+      const keys = (ev as CustomEvent<{ keys?: string[] }>).detail?.keys || [];
+      try {
+        if (!keys.length || keys.includes("cinside-favorite-sites-left")) {
+          const raw = localStorage.getItem("cinside-favorite-sites-left");
+          if (raw) setLeftFavoriteSites(JSON.parse(raw));
+        }
+        if (!keys.length || keys.includes("cinside-favorite-sites-right")) {
+          const raw = localStorage.getItem("cinside-favorite-sites-right");
+          if (raw) setRightFavoriteSites(JSON.parse(raw));
+        }
+        // 账号面板若已打开，通过自定义事件让它自行重读
+        window.dispatchEvent(new CustomEvent("cinside-credentials-changed"));
+      } catch {}
+    };
+    window.addEventListener("cinside-mini-data-changed", onMiniData);
+    void window.electronAPI?.miniSkillPending?.().then((r) => {
+      (r?.templates || []).forEach(acceptSkill);
+    }).catch(() => {});
+    return () => {
+      if (typeof off === "function") off();
+      window.removeEventListener("cinside-mini-skills-changed", onLegacyInject);
+      window.removeEventListener("cinside-mini-data-changed", onMiniData);
+    };
   }, []);
 
   // ============ 功能1：网页文档提取（PDF/图片 → OCR/文档解析 → 左右对比） ============
@@ -4398,6 +4522,8 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
     // ResizeObserver 重新同步 BrowserView 位置，防止原生视图覆盖 header 按钮
     setTimeout(() => window.dispatchEvent(new Event("resize")), 50);
   };
+  // 供前面的 dock 状态回调调用，始终指向最新的退出选择模式实现。
+  exitSelectModeRef.current = exitSelectMode;
 
   // ============ 头像提取模式 ============
   const enterAvatarMode = () => {
@@ -8784,6 +8910,8 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
         }
         // === web 模式（原有）：按 selector 重新读取图片/PDF URL → OCR 提取 ===
         console.log(`[executeMark] DOC-EXTRACT side=${side}, selector=${mark.selector}`);
+        // 先等元素出现：前置点击刚跳转时详情页可能还在渲染，立即读会 not_found 白失败
+        await waitElementAppear(side, mark.selector, 8000, inPopup);
         const readScript = `
           ${DEEP_QUERY_HELPER}
           (function() {
@@ -8799,7 +8927,13 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
           })();
         `;
         const readRes = await execJS(readScript) as { ok: boolean; url?: string; reason?: string } | null;
-        const docUrl = readRes?.url || mark.docUrl || "";
+        let docUrl = readRes?.url || mark.docUrl || "";
+        // 兜底：模板里存的是教学时那张卡的 docUrl（别人的文件）时不能直接用——
+        // 元素没读到 URL 就报错，绝不拿旧 URL 提取别人的文件
+        if (!readRes?.url && mark.docUrl) {
+          rlog(`[executeMark] ⚠️ 元素未读到文件地址，模板 docUrl 是教学样本（可能属于别人），不使用: ${mark.selector}`);
+          docUrl = "";
+        }
         if (!docUrl) {
           throw new Error(`文件提取失败: 元素未找到或无文件地址 (${mark.selector})`);
         }
@@ -8813,32 +8947,77 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
         })();
         docRuntimeFileSlotsRef.current[mark.id] = { url: docUrl, filename: urlName };
         lastDocRuntimeFileRef.current = { url: docUrl, filename: urlName, markId: mark.id };
-        // 调后端提取并弹审查面板（异步不阻塞批量循环，面板自动覆盖上一条）
-        // 目标字段：优先只提取「提取元素」面板绑定 Excel 列的元素（未绑定的不提取，省 LLM/VIZ 时间）
+        // 调后端提取。目标字段：优先只提取「提取元素」面板绑定 Excel 列的元素
         const targetFields = computeDocTargetFields(mappings);
-        extractUrlWithVisionFallback(docUrl, targetFields, urlName, settingsRef.current.ocr_engine || "vision")
+        updateLiveStepDetail(`文件提取中：${urlName}`);
+        const rid = record?.record_id || "_default";
+        const ocrEngine = settingsRef.current.ocr_engine || "vision";
+        const urlPromise = extractUrlWithVisionFallback(docUrl, targetFields, urlName, ocrEngine)
           .then((result) => {
-            // LOOP 运行期不设置浮动审查面板状态（否则停止后面板会残留飘出）
-            if (isAnyRunningRef.current) return;
-            setDocExtractPanel({
-              imageUrl: toPreviewImageUrl(docUrl, result.processed_image),
+            // 提取结果写入 docExtractsByRecord：字段对比（提取值 vs Excel 列）、
+            // 后续 input 步骤的 docFields 取值、文件处理面板都从这里读——
+            // 此前 web 模式只弹浮层不落库，LOOP 运行期浮层被禁 → 结果凭空消失，
+            // 后续绑定提取字段的步骤取不到值，看起来就是「卡住」
+            const hasProcessed = !!result.processed_image;
+            const newExtract: DocExtractState = {
               filename: result.filename,
               method: result.method,
-            ocr_backend: result.ocr_backend,
+              ocr_backend: result.ocr_backend,
               text: result.text,
               fields: result.fields,
-              side,
-              workflow: side === "left" ? "entry" : "review",
+              entries: [],
+              source: hasProcessed ? (result.filename || urlName) : docUrl,
+              file_url: hasProcessed ? (result.filename || urlName) : docUrl,
+              processed_image: toProcBlobUrl(result.processed_image),
+              mrz_warnings: result.mrz_warnings,
               fallback: result.fallback,
-              sourceDataUrl: docUrl,
-              targetFields,
-              altResult: null,
+              requested_fields: targetFields,
+            };
+            setDocExtractsByRecord((prev) => {
+              const arr = prev[rid] || [];
+              const filtered = arr.filter((e) => e.file_url !== newExtract.file_url);
+              return { ...prev, [rid]: [...filtered, newExtract] };
             });
-            setDocExtractActiveTab("primary");
+            setActiveDocIndex(999);
+            setDocSignal((s) => s + 1);
+            updateLiveStepDetail(`文件提取完成：${result.filename}`);
+            // 非运行期才弹浮动审查面板（运行期结果已进文件处理面板）
+            if (!isAnyRunningRef.current) {
+              setDocExtractPanel({
+                imageUrl: toPreviewImageUrl(docUrl, result.processed_image),
+                filename: result.filename,
+                method: result.method,
+                ocr_backend: result.ocr_backend,
+                text: result.text,
+                fields: result.fields,
+                side,
+                workflow: side === "left" ? "entry" : "review",
+                fallback: result.fallback,
+                sourceDataUrl: docUrl,
+                targetFields,
+                altResult: null,
+              });
+              setDocExtractActiveTab("primary");
+            }
+            return result;
           })
           .catch((e) => {
-            rlog(`[executeMark] 文件提取失败: ${e instanceof Error ? e.message : String(e)}`);
+            const msg = e instanceof Error ? e.message : String(e);
+            rlog(`[executeMark] 文件提取失败: ${msg}`);
+            updateLiveStepDetail(`文件提取失败：${msg}`);
+            throw e;
           });
+        // 高速模式/两遍式 pass1：OCR 后台并行，浏览器步骤继续；记录末尾 join 点统一等待。
+        // 普通模式：同步等提取完成（有 240s API 超时兜底，不会无限等），
+        // 失败直接抛给步骤循环按失败处理——不再静默吞掉让后续步骤拿空值硬跑。
+        if ((settingsRef.current.high_speed_mode === true || passDeferActiveRef.current) && isAnyRunningRef.current) {
+          const arr = bgOcrPromisesRef.current.get(rid) || [];
+          arr.push(urlPromise.catch(() => null)); // join 用 allSettled，这里再兜一层防未处理拒绝
+          bgOcrPromisesRef.current.set(rid, arr);
+          rlog(`[executeMark] URL 提取后台并行（${urlName}），浏览器步骤继续`);
+          return;
+        }
+        await urlPromise;
         return;
       }
       console.log(`[executeMark] CLICK side=${side}, selector=${mark.selector}, label=${mark.label}`);
@@ -10990,17 +11169,33 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
         return { ok: true, count: newCards.length, total: s.cardPool.length + newCards.length };
       },
       saveTemplate: (tpl) => {
-        saveSkill(tpl);
+        // 补齐运行所需的帧信息（与手工教学保存一致）：互换帧 + 两侧网站 origin
+        const enriched: WorkflowTemplate = {
+          ...tpl,
+          flipped: layoutFlippedRef.current,
+          siteOrigins: captureSiteOrigins(),
+        };
+        saveSkill(enriched);
         setSkillVersion((v) => v + 1);
-        setWorkflowTemplate(tpl);
-        workflowTemplateRef.current = tpl;
-        lastTemplateRef.current = tpl;
+        setWorkflowTemplate(enriched);
+        workflowTemplateRef.current = enriched;
+        lastTemplateRef.current = enriched;
+        // —— 界面联动：把教学完成后的那套 UI 状态搬过来，让用户在下栏看到全部步骤 ——
+        // 步骤标记回填（字段对比/循环操作步骤列表的数据源）
+        setPickedMarks([...enriched.dataSourceMarks, ...enriched.reviewMarks, ...enriched.entryMarks]);
+        setMappings(getTemplateMappings(enriched));
+        setAppMode(enriched.mode);
+        setTeachingPhase("done");
+        // 下栏亮出来并切到字段对比 tab（文件处理/提取元素在同一栏的 tab 里）
+        setBottomPanelOpen(true);
+        setDocSignal((s) => s + 1);
+        setLogSignal((s) => s + 1);
         // 绑定到全部卡片（HARNESS 任务默认整表批量）
         const now = Date.now();
         setCardLoopMap((prev) => {
           const next = { ...prev };
           for (const c of loopBridgeStateRef.current.cardPool) {
-            next[c.record_id] = { loopId: tpl.id, loopName: tpl.name, setAt: now };
+            next[c.record_id] = { loopId: enriched.id, loopName: enriched.name, setAt: now };
           }
           return next;
         });
@@ -11010,19 +11205,29 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
         if (s.batchRunning || s.singleRunning || s.queueRunning) {
           return { ok: false, error: "当前有 LOOP 正在执行，等它结束再试" };
         }
+        // 界面联动：退出 HARNESS 清屏桌面、回到 web 执行视图，亮出下栏（字段对比/文件处理/提取元素）
+        setTaskType("web");
+        setFocusBottomMode(false);
+        setBottomPanelOpen(true);
         setSelectedId(record.record_id);
         setExecRecordId(record.record_id);
         setHasRunOnce(true);
         setSingleRunning(true);
         setLogSignal((n) => n + 1);
         try {
-          const r = await executeTemplateForRecord(tpl, record, 0, undefined, { wrapWithVerify: tpl.mode !== "entry" });
+          const r = await executeTemplateForRecord(tpl, record, 0, (ri, mark) => {
+            // 每一步开始：下栏步骤光标跟随（与 runBatch 的 onStepStart 同款联动）
+            setBatchMarkCursor({ recordIndex: ri, markOrder: mark.order });
+          }, { wrapWithVerify: tpl.mode !== "entry" });
+          // 试跑完成：切到字段对比 tab 展示本卡结果
+          setDocSignal((n) => n + 1);
           return {
             ok: r.success,
             success: r.success,
             error: r.error || undefined,
             failed_order: r.failedOrder,
             fills: (r.fills || []).slice(0, 30),
+            comparisons: (r.comparisons || []).slice(0, 30).map((c) => ({ field: c.field, match: c.match })),
             note: r.success ? "第一张卡片完整跑通（CIRCLE 全部步骤）。可以 loop_run_all 批量执行其余卡片。" : "试跑失败：按 error/failed_order 修模板或页面后重试",
           };
         } catch (e) {
@@ -11041,6 +11246,10 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
         }
         const fn = runBatchRef.current;
         if (!fn) return { ok: false, error: "LOOP 引擎未就绪" };
+        // 界面联动：回到 web 执行视图 + 亮出下栏，runBatch 内部会逐卡驱动字段对比/文件处理
+        setTaskType("web");
+        setFocusBottomMode(false);
+        setBottomPanelOpen(true);
         await fn(tpl, targetIds);
         // runBatch 结束后从最新状态统计（batchResults 由 setState 更新，读 ref 快照可能滞后一拍，
         // 这里等一个渲染帧后再取）
@@ -11071,7 +11280,7 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
       getCards: () => loopBridgeStateRef.current.cardPool,
       getTemplate: (id) => getSkillById(id),
     });
-  }, [generateCards, executeTemplateForRecord]);
+  }, [generateCards, executeTemplateForRecord, captureSiteOrigins]);
 
   // batchResults 的 ref 镜像（runAll 统计用，避免闭包过期）
   const batchResultsRef = useRef(batchResults);
@@ -13564,6 +13773,89 @@ const lastDocRuntimeFileRef = useRef<{ dataUrl?: string; url?: string; filename:
     window.electronAPI.viewSetLoopBindArmed("left", armLeft, loopCol).catch(() => {});
     window.electronAPI.viewSetLoopBindArmed("right", armRight, loopCol).catch(() => {});
   }, [selectedExcelColumn, rightSelectedColumn, rightBindColumn, isAnyRunning, replaying, addingStepMode, addingClickMode, addingDocExtractMode, bindInputSide, leftViewMode, rightViewMode]);
+
+  // === CINSIDEmini 常驻武装 ===
+  // 开启后左右网页侧（BrowserView/脱离/弹窗）注册常驻右键菜单，无需进入任何设置模式；
+  // 运行/回放中不武装，避免抢占执行期的右键行为。开关持久化到 localStorage。
+  const prevMiniModeForFocusRef = useRef(false);
+  useEffect(() => {
+    try { localStorage.setItem("cinside-mini-mode", miniMode ? "1" : "0"); } catch {}
+    // 只在「关闭 → 开启」的瞬间聚焦一次；之后执行状态/视图变化不能覆盖用户手动还原的布局。
+    if (miniMode && !prevMiniModeForFocusRef.current) setFocusBottomMode(true);
+    prevMiniModeForFocusRef.current = miniMode;
+    if (!window.electronAPI?.viewSetMiniMode) return;
+    const idle = !isAnyRunning && !replaying;
+    const armLeft = miniMode && idle && leftViewMode === "web";
+    const armRight = miniMode && idle && rightViewMode === "web";
+    window.electronAPI.viewSetMiniMode("left", armLeft).catch(() => {});
+    window.electronAPI.viewSetMiniMode("right", armRight).catch(() => {});
+  }, [miniMode, isAnyRunning, replaying, leftViewMode, rightViewMode]);
+
+  // === CINSIDEmini 跨实例模式切换（保留兼容监听）===
+  // 旧行为：已有实例时再点快捷方式，主进程 second-instance 会发 cinside-force-mini
+  // 把本体就地切成对应模式。现已改为「两个入口各管各的窗口」：
+  // mini 入口只挂 dock 侧边栏、不拉起也不切换本体，因此主进程不再发送此事件；
+  // 这里保留监听，兼容仍在发送该事件的旧主进程。
+  useEffect(() => {
+    if (!window.electronAPI?.onForceMini) return;
+    const off = window.electronAPI.onForceMini((enabled: boolean) => {
+      setMiniMode(enabled);
+      setMiniEntry(enabled);
+    });
+    return () => off?.();
+  }, []);
+
+  // === CINSIDEmini 动作执行：网页右键菜单「点击 / 选中」===
+  // 菜单脚本发回 mini-action 消息 → 落为对应 PickedMark（点击还会真实 el.click()）。
+  // 用 ref 持有最新实现，onViewMessage 稳定回调直接调 ref，避免闭包读到旧状态。
+  const handleMiniActionRef = useRef<(side: ViewSide, payload: { action: string; selector: string; label?: string; tag?: string; value?: string }) => void>(() => {});
+  const handleMiniAction = (side: ViewSide, p: { action: string; selector: string; label?: string; tag?: string; value?: string }) => {
+    const workflow = teachingPhaseRef.current === "entry" || teachingPhaseRef.current === "review" ? teachingPhaseRef.current : "data-source";
+    const name = p.label || p.tag || p.selector;
+    if (p.action === "click") {
+      addPickedMark({
+        side,
+        source: "web",
+        selector: p.selector,
+        label: `点击 · ${name}`,
+        value: p.value || "",
+        workflow,
+        action: "click",
+        recordId: selected?.record_id,
+        tag: p.tag || "",
+        type: "",
+      });
+      // 立即真实点击一次（与左键拾取的点击行为一致）
+      void performRealClick(side, p.selector);
+      setSuccessToast(`已添加「点击」步骤`);
+    } else {
+      addPickedMark({
+        side,
+        source: "web",
+        selector: p.selector,
+        label: `选中 · ${name}`,
+        value: p.value || "",
+        workflow,
+        action: "pick",
+        recordId: selected?.record_id,
+        tag: p.tag || "",
+        type: "",
+      });
+      setSuccessToast(`已选中「${name}」`);
+    }
+  };
+  handleMiniActionRef.current = handleMiniAction;
+
+  // mini-action 消息监听（独立于 picker 的 picking 状态，常驻有效）
+  useEffect(() => {
+    if (!window.electronAPI) return;
+    const off = window.electronAPI.onViewMessage((msg) => {
+      if (msg.payload?.kind !== "mini-action") return;
+      const p = msg.payload as unknown as { action: string; selector: string; label?: string; tag?: string; value?: string };
+      handleMiniActionRef.current(msg.side, p);
+    });
+    return () => off?.();
+  }, []);
 
   // === 元素屏蔽功能 ===
   // 应用屏蔽规则到指定 side（从 localStorage 读取该 host 的规则 + 自动侧边栏折叠规则，发送到主进程）
@@ -16900,9 +17192,17 @@ type: info.type,
         } as React.CSSProperties}
       >
         <button
-          onClick={() => switchTaskType("select")}
-          className="flex items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-slate-100/70"
-          title="切换任务类型：返回「选择任务类型」首页"
+          onClick={() => {
+            if (miniLayoutLocked) return;
+            switchTaskType("select");
+          }}
+          disabled={miniLayoutLocked}
+          aria-disabled={miniLayoutLocked}
+          className={[
+            "flex items-center gap-1 rounded-md px-1 py-0.5 transition-colors",
+            miniLayoutLocked ? "cursor-not-allowed opacity-40" : "hover:bg-slate-100/70",
+          ].join(" ")}
+          title={miniLayoutLocked ? miniLockedTip("切换任务") : "切换任务类型：返回「选择任务类型」首页"}
         >
           <img
             src={appIconPng}
@@ -16910,6 +17210,15 @@ type: info.type,
             className="h-5 w-5 app-icon-img"
           />
           <LogoWordmark className="h-5 logo-wordmark -ml-1.5 translate-y-0.5" />
+          {miniEntry && (
+            <span
+              className="ml-1 rounded px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-white"
+              style={{ background: "linear-gradient(90deg,#6366f1,#8b5cf6)" }}
+              title="CINSIDEmini 模式：直接右键网页元素选择「点击 / 输入 / 选中」"
+            >
+              mini
+            </span>
+          )}
         </button>
         <div className="flex min-w-0 flex-1 items-center gap-2">
         {/* SKILL 管理按钮 */}
@@ -16921,14 +17230,16 @@ type: info.type,
           <BookMarked size={16} />
         </button>
 
-        {/* 外挂插件开关 */}
+        {/* 第二个按钮统一开关 CINSIDEmini：侧边栏 + 右键武装，不再重复显示闪电按钮 */}
         <button
           onClick={toggleDock}
           className={[
             "chrome-icon-btn flex items-center justify-center w-7 h-7 rounded-md transition-colors",
-            dockOpen ? "is-on" : "",
+            miniLayoutLocked || dockOpen ? "is-on" : "",
           ].join(" ")}
-          title="站外循环：在屏幕边缘挂一个悬浮条，设置「提取源」和「操作页」后 AI 自主循环填写；数据痕迹见下方「站外循环记录」"
+          title={miniLayoutLocked
+            ? "关闭 CINSIDEmini 并恢复原版布局"
+            : "CINSIDEmini：开启边缘侧边栏与网页右键直选；再次点击关闭并恢复被禁用的按钮"}
         >
           <Rotate3D size={16} />
         </button>
@@ -17144,18 +17455,25 @@ type: info.type,
 
         {/* 教学模式 / 录入流操作开关（仅录入模式显示"录入流操作"，LOOP/审查模式显示"教学模式"） */}
         <button
-          onClick={() => (selectMode ? exitSelectMode() : enterSelectMode())}
+          onClick={() => {
+            if (miniLayoutLocked) return;
+            if (selectMode) exitSelectMode();
+            else enterSelectMode();
+          }}
+          disabled={miniLayoutLocked}
+          aria-disabled={miniLayoutLocked}
           className={[
             "flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-all",
+            miniLayoutLocked ? "cursor-not-allowed opacity-40" : "",
             selectMode
               ? "bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-sm ring-1 ring-indigo-400"
               : "bg-white/70 text-slate-600 ring-1 ring-slate-200 hover:bg-white hover:text-slate-900",
           ].join(" ")}
-          title={appMode === "entry"
+          title={miniLayoutLocked ? miniLockedTip("循环操作") : (appMode === "entry"
             ? "录入流操作：点右侧表单输入框，再从左侧 Excel 选对应字段填入"
             : appMode === "loop"
               ? "循环操作：配置 LOOP 循环执行步骤"
-              : "步骤设置：选中 Excel 列作为 LOOP 变量，依次配置输入、点击、审查、录入步骤"
+              : "步骤设置：选中 Excel 列作为 LOOP 变量，依次配置输入、点击、审查、录入步骤")
           }
         >
           <MousePointerClick className="h-3 w-3" />
@@ -17531,6 +17849,7 @@ type: info.type,
           </button>
           <button
             onClick={() => {
+              if (miniLayoutLocked) return;
               if (!focusBottomMode) {
                 setBottomPanelOpen(true);
                 savedBottomHeightRef.current = bottomPanelHeight;
@@ -17539,11 +17858,14 @@ type: info.type,
                 setFocusBottomMode(false);
               }
             }}
+            disabled={miniLayoutLocked}
+            aria-disabled={miniLayoutLocked}
             className={[
               "chrome-icon-btn rounded p-1.5 transition-colors",
               focusBottomMode ? "is-on" : "",
+              miniLayoutLocked ? "is-disabled cursor-not-allowed opacity-40" : "",
             ].join(" ")}
-            title={focusBottomMode ? "还原布局：恢复上方浏览器面板" : "聚焦下方：隐藏上方浏览器面板，下方审查面板铺满全屏"}
+            title={miniLayoutLocked ? miniLockedTip("聚焦布局切换") : (focusBottomMode ? "还原布局：恢复上方浏览器面板" : "聚焦下方：隐藏上方浏览器面板，下方审查面板铺满全屏")}
           >
             <Maximize2 className="h-4 w-4" />
           </button>
@@ -18144,6 +18466,7 @@ type: info.type,
                       focusColumn={excelFocusColumn}
                       hoverColumn={excelHoverColumn}
                       side="right"
+                      miniMode={miniMode}
                     />
                   )}
                 </BrowserPane>

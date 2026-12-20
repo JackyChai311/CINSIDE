@@ -278,6 +278,8 @@ interface Props {
   hoverColumn?: string | null;
   /** 数据侧（left/right）：底部状态条显示「导出」按钮，把修正后的数据写回 Excel */
   side?: "left" | "right";
+  /** CINSIDEmini：开启后表头右键菜单追加「选中此列为 LOOP 变量」（无需先进入选择模式） */
+  miniMode?: boolean;
 }
 
 /**
@@ -310,6 +312,7 @@ export default function ExcelView({
   focusColumn = null,
   hoverColumn = null,
   side,
+  miniMode = false,
 }: Props) {
   const [filter, setFilter] = useState("");
   // ===== 行范围框选（两格点选 / 拖拽）：状态完全留在 ExcelView 内部 =====
@@ -549,11 +552,19 @@ export default function ExcelView({
   }, [pickedMarks]);
 
   // 表头右键菜单：阻止默认菜单，弹出自定义菜单
+  // mini 模式下即使没有字段映射回调也弹窗（至少提供「选中此列为 LOOP 变量」）
   const handleHeaderContextMenu = (e: React.MouseEvent, column: string) => {
-    if (!onFieldColumnMapChange) return;
+    if (!onFieldColumnMapChange && !miniMode) return;
     e.preventDefault();
     e.stopPropagation();
     setCtxMenu({ column, x: e.clientX, y: e.clientY });
+  };
+
+  // CINSIDEmini：右键列头直接「选中此列为 LOOP 变量」（等同左键点列头，再点取消）
+  const handleMiniSelectColumn = () => {
+    if (!ctxMenu || !onSelectColumn) return;
+    onSelectColumn(ctxMenu.column === selectedColumn ? null : ctxMenu.column);
+    setCtxMenu(null);
   };
 
   // 点击页面其他地方关闭右键菜单
@@ -909,7 +920,27 @@ export default function ExcelView({
           <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] font-medium text-slate-400">
             标记 <span className="font-semibold text-slate-600">「{ctxMenu.column}」</span> 为：
           </div>
-          {STANDARD_FIELDS.map(({ key, label, Icon }) => {
+          {miniMode && onSelectColumn && (
+            <>
+              <button
+                type="button"
+                onClick={handleMiniSelectColumn}
+                className={[
+                  "flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] transition-colors",
+                  selectedColumn === ctxMenu.column
+                    ? "bg-violet-50 font-semibold text-violet-700"
+                    : "font-medium text-violet-600 hover:bg-violet-50",
+                ].join(" ")}
+              >
+                <MousePointerClick className="h-3.5 w-3.5 shrink-0" />
+                <span className="flex-1">选中此列为 LOOP 变量</span>
+                {selectedColumn === ctxMenu.column && <Check className="h-3 w-3" />}
+              </button>
+              <div className="my-1 border-t border-slate-100" />
+            </>
+          )}
+          {/* 标准字段标记项仅在支持字段映射的视图（左侧）显示，避免点了无反应的无效项 */}
+          {onFieldColumnMapChange && STANDARD_FIELDS.map(({ key, label, Icon }) => {
             const isMarked = fieldColumnMap[key] === ctxMenu.column;
             const otherCol = fieldColumnMap[key];
             return (

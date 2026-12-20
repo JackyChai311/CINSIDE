@@ -8,7 +8,9 @@ __pycache__/
 dist/
 dist-electron/
 backend/dist/
+backend/dist-mini/
 backend/build/
+backend/build-mini/
 frontend/dist/
 
 # TypeScript build cache

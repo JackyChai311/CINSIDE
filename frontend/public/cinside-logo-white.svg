@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500" width="500" height="500">
+  <!-- CINSIDE 正式 LOGO 的白色描边版（与 assets/app-icon.svg 同构，仅换色、去衬底） -->
+  <g transform="translate(-53.75 -20) scale(1.35)">
+    <path fill="none" stroke="#FFFFFF" stroke-width="18"
+          stroke-linecap="round" stroke-linejoin="round"
+          d="M282 330 H146
+             A56 56 0 0 1 90 274 V126
+             A56 56 0 0 1 146 70 H304
+             A56 56 0 0 1 360 126
+             V170
+             H300 A26 26 0 0 0 274 196 V214
+             A26 26 0 0 0 300 240
+             H360 V274
+             A56 56 0 0 1 304 330
+             H282"/>
+  </g>
+</svg>

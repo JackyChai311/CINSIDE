@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      build_mac:
+        description: "同时构建 macOS 版（默认关闭：发版只构建 Windows）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -92,6 +97,8 @@ jobs:
   build-mac:
     name: macOS ${{ matrix.arch }}
     needs: [quality-web, quality-api]
+    # macOS 版已停更：tag 发版只构建 Windows。仅在手动触发并勾选 build_mac 时才构建 macOS。
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_mac }}
     strategy:
       fail-fast: false
       matrix:

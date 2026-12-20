@@ -26,8 +26,6 @@ import type {
   PPTSection,
   PPTStyleProfile,
   PPTTextPatch,
-  PluginRecord,
-  PluginStatus,
   ScreenshotEvent,
   VerificationReport,
   VerificationResult,
@@ -35,10 +33,15 @@ import type {
   WorkflowConfig,
 } from "../types";
 
-// Electron 生产环境从 file:// 加载，需要用绝对地址访问后端
+// Electron 生产环境从 file:// 加载，需要用绝对地址访问后端。
+// 统一使用 backendOrigin（mini 独立入口是 8003，不能写死 8000）。
+import { BACKEND_ORIGIN, BACKEND_PORT } from "../lib/backendOrigin";
+const isMiniQuery =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("mini") === "1";
 const API_HOST =
-  typeof window !== "undefined" && window.electronAPI && !window.location.hostname
-    ? "http://localhost:8000"
+  typeof window !== "undefined" && window.electronAPI && (!window.location.hostname || isMiniQuery)
+    ? BACKEND_ORIGIN
     : "";
 const BASE = `${API_HOST}/api`;
 
@@ -173,6 +176,9 @@ export const api = {
   getConfig: () => jsonFetch<AppConfig>(`${BASE}/config`),
 
   getSettings: () => jsonFetch<AppSettings>(`${BASE}/config/settings`, undefined, 10000),
+
+  /** 浏览器开发环境下读取 mini 步骤；Electron 优先走主进程快照（可跨 dev/prod 数据目录） */
+  getMiniSteps: () => jsonFetch<{ steps: Array<Record<string, unknown>> }>(`${BASE}/mini/steps`, undefined, 5000),
 
   saveSettings: (settings: Partial<AppSettings>) =>
     jsonFetch<{ ok: boolean; error?: string }>(
@@ -526,21 +532,6 @@ export const api = {
         source_url: sourceUrl || null,
       }),
     }, docTimeout(filename)),
-
-  // ========== 外挂插件（体外循环） ==========
-
-  pluginStatus: () => jsonFetch<PluginStatus>(`${BASE}/plugin/status`),
-
-  pluginRecords: () => jsonFetch<{ records: PluginRecord[] }>(`${BASE}/plugin/records`),
-
-  pluginClearRecords: () =>
-    jsonFetch<{ ok: boolean }>(`${BASE}/plugin/records`, { method: "DELETE" }),
-
-  pluginStart: () =>
-    jsonFetch<PluginStatus>(`${BASE}/plugin/start`, { method: "POST" }),
-
-  pluginStop: () =>
-    jsonFetch<PluginStatus>(`${BASE}/plugin/stop`, { method: "POST" }),
 
   // ========== LOOP 卡片分享（GitHub Gist）==========
 
@@ -1211,7 +1202,7 @@ export function subscribeTask(
   onClose?: () => void
 ): WebSocket {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const host = API_HOST ? "localhost:8000" : location.host;
+  const host = API_HOST ? `localhost:${BACKEND_PORT}` : location.host;
   // WebSocket 的浏览器 API 不支持自定义请求头，令牌只能走查询串。
   // 后端 auth.extract_token 会依次看 X-CINSIDE-Token 与 ?token=。
   const token = apiToken();

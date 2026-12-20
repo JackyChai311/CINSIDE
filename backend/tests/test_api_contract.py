@@ -78,12 +78,22 @@ KNOWN_PATHS = frozenset(
         "/api/document/preview",
         "/api/document/preview-url",
         "/api/health",
-        "/api/plugin/config",
-        "/api/plugin/records",
-        "/api/plugin/start",
-        "/api/plugin/status",
-        "/api/plugin/stop",
-        "/api/plugin/tabs",
+        "/api/mini/tabs",
+        "/api/mini/tabs/activate",
+        "/api/mini/inject",
+        "/api/mini/action",
+        "/api/mini/evaluate",
+        "/api/mini/messages",
+        "/api/mini/steps",
+        "/api/mini/steps/{step_id}",
+        "/api/mini/excel/columns",
+        "/api/mini/excel/data",
+        "/api/mini/excel/cell",
+        "/api/mini/excel/write",
+        "/api/mini/excel/new",
+        "/api/mini/files/find",
+        "/api/mini/upload",
+        "/api/mini/excel/sheets",
         "/api/ppt/ai-info",
         "/api/ppt/analyze",
         "/api/ppt/analyze-stream",
@@ -142,11 +152,12 @@ def test_all_routers_are_actually_mounted():
     提醒：include_router 在 app.routes 顶层生成的是 _IncludedRouter 中间对象，
     直接遍历 app.routes 只看到 21 项，会误判为"路由没挂上"。
     """
-    from app.routers import archive, config, cowork, document, plugin, ppt, upload, verify, ws
+    from app.routers import archive, config, cowork, document, mini, ppt, upload, verify, ws
 
-    total = sum(len(m.router.routes) for m in (upload, verify, config, document, ppt, cowork, archive, plugin, ws))
-    # 94 = 93 + /api/upload/excel-load-path（HARNESS 派单对象按路径载入表格）
-    assert total == 94, f"router 内路由总数应为 94，实际 {total}"
+    total = sum(len(m.router.routes) for m in (upload, verify, config, document, ppt, cowork, archive, mini, ws))
+    # 106 = 92 + /api/upload/excel-load-path + /api/mini/* 20 个路由装饰器
+    #       （含 /excel/write、/excel/new、/files/find、/upload）
+    assert total == 106, f"router 内路由总数应为 106，实际 {total}"
 
 
 # ============ 基础端点响应结构 ============

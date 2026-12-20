@@ -65,6 +65,8 @@ export interface ElectronAPI {
   onBackendReady: (callback: () => void) => void;
   /** 进程间接口令牌；仅自家渲染进程有（第三方网页的 BrowserView 无 preload）。 */
   apiToken?: string;
+  /** 主进程实际后端端口（mini 与主程序不同）。 */
+  backendPort?: string;
 
   // === 自动更新 ===
   updateCheckNow: () => Promise<{ ok: boolean; message?: string; result?: unknown }>;
@@ -135,6 +137,10 @@ export interface ElectronAPI {
   viewSetBindInputMode: (side: ViewSide, enabled: boolean) => Promise<unknown>;
   // LOOP 常驻右键绑定：选好 LOOP 列后开启，右键输入框即可绑定该列（无需进入绑定模式）
   viewSetLoopBindArmed: (side: ViewSide, enabled: boolean, loopCol?: string) => Promise<unknown>;
+  // CINSIDEmini：开启后网页侧常驻右键菜单，直接对任意元素选择「点击 / 输入 / 选中」
+  viewSetMiniMode: (side: ViewSide, enabled: boolean) => Promise<unknown>;
+  // 重复点击快捷方式触发 second-instance 时，主进程通知渲染进程切换 mini 模式（true=mini）
+  onForceMini: (callback: (enabled: boolean) => void) => () => void;
   // 框选模式（日格子多选）：true=拖拽框选，false=单点选择
   viewSetMarqueeMode: (side: ViewSide, enabled: boolean) => Promise<unknown>;
   // 回传 Excel 列列表到 picker 脚本（右键菜单响应）
@@ -233,11 +239,20 @@ export interface ElectronAPI {
   onPopupCreated: (callback: (data: { parentSide: ViewSide; url: string }) => void) => () => void;
   onPopupClosed: (callback: (data: { parentSide: ViewSide }) => void) => () => void;
 
-  // === 外挂插件：屏幕边缘悬浮条 ===
+  // === CINSIDEmini：屏幕边缘悬浮小应用 ===
   dockToggle: () => Promise<{ open: boolean }>;
   dockIsOpen: () => Promise<boolean>;
-  pluginApi: (path: string, method?: string, body?: unknown) => Promise<{ ok: boolean; status: number; data: unknown }>;
+  miniStepsSnapshot: () => Promise<{
+    ok: boolean;
+    steps: Array<Record<string, unknown>>;
+    mtime?: number;
+    source?: string;
+    error?: string;
+  }>;
   onDockState: (callback: (data: { open: boolean }) => void) => () => void;
+  onMiniSkillImported: (callback: (template: import("./types").WorkflowTemplate) => void) => () => void;
+  miniSkillPending: () => Promise<{ ok: boolean; templates: import("./types").WorkflowTemplate[] }>;
+  miniSkillAck: (ids: string[]) => Promise<{ ok: boolean; left?: number }>;
 
   // === 账号密码两段式粘贴 ===
   /** 启动两段式粘贴：主进程会拦截对应 side 的 Ctrl+V，第一次粘贴 username，第二次粘贴 password */

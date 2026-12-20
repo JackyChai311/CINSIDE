@@ -529,6 +529,10 @@ class HarnessTools:
         self.done_summary: str | None = None
         # 视频页画面缓存：slide_screenshot 产出的 PNG 路径（模型直接引用）
         self._shot_seq = 0
+        # LOOP SOP 守门：批量任务里模型绕过 loop_* 直接逐条 web_click/web_type 时，
+        # 前几次放行（登录/关弹窗等一次性操作合法），连续超过阈值就在工具结果里注入 SOP 提醒
+        self._web_action_streak = 0
+        self._loop_used = False
 
     # ---------- 下发 ----------
 
@@ -569,6 +573,32 @@ class HarnessTools:
 
     async def run(self, name: str, args: dict | None) -> dict:
         args = args or {}
+        try:
+            result = await self._run_inner(name, args)
+            # LOOP SOP 守门：绑了 Excel（说明是数据驱动任务）却一直没用 loop_*，
+            # 手工网页动作从第 3 次起每次都在结果里注入提醒，把模型拉回 SOP。
+            if (
+                self.web and self.excel and not self._loop_used
+                and name in ("web_click", "web_type", "web_select")
+                and isinstance(result, dict) and result.get("ok")
+            ):
+                self._web_action_streak += 1
+                if self._web_action_streak >= 3:
+                    result["sop_reminder"] = (
+                        f"【SOP 提醒·第 {self._web_action_streak} 次手工动作】本任务绑定了网页+Excel，属于批量数据任务："
+                        "请停止逐条手工操作，改走 LOOP 引擎 SOP——"
+                        "loop_status → loop_make_cards → 摸清选择器 → loop_build_template（完整 CIRCLE）"
+                        "→ loop_run_first 试跑 → loop_run_all 批量。"
+                        "无论 Excel→网页 还是 网页→Excel 都走这条 SOP。"
+                        "手工逐条执行用户看不到步骤、无法复用，且会耗尽步数预算。"
+                    )
+            return result
+        except (CDPError, ExcelError, SlideError, WorkspaceError) as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:  # 工具内部的意外错误也不能炸掉整个循环
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    async def _run_inner(self, name: str, args: dict) -> dict:
         try:
             if name == "web_observe":
                 return await self._web_observe(args)
@@ -681,6 +711,8 @@ class HarnessTools:
 
                 if not self.web and name != "loop_status":
                     return {"ok": False, "error": "LOOP 引擎需要绑定网页对象（操作发生在 BrowserPane 里）"}
+                self._loop_used = True
+                self._web_action_streak = 0
                 # 把 Excel 路径一并传给前端（生成卡片要用同一份数据）
                 payload = dict(args or {})
                 if self.excel:

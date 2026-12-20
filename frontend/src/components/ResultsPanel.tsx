@@ -62,6 +62,7 @@ import type {
   VerificationStep,
 } from "../types";
 import { api } from "../api/client";
+import { IS_MINI_ENTRY } from "../lib/backendOrigin";
 import {
   FIELD_LABELS,
   MATCH_LABELS,
@@ -583,6 +584,191 @@ interface SideCompareRow {
   note?: string | null;
   /** 原始报告条目（审查修正功能用） */
   entry?: VerificationReportEntry;
+}
+
+type MiniStepRecord = {
+  id?: string;
+  action?: string;
+  label?: string;
+  selector?: string;
+  url?: string;
+  value?: string;
+  status?: string;
+  last_error?: string;
+  last_result?: string;
+  last_run_at?: number;
+  created_at?: number;
+  excel_col?: string;
+  excel_col_name?: string;
+  row_index?: number;
+};
+
+const MINI_ACTION_LABELS: Record<string, string> = {
+  click: "点击",
+  input: "输入",
+  pick: "选中",
+  check: "检查",
+  excel: "Excel",
+};
+
+function formatMiniTime(ts?: number) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+/** 轮询 CINSIDEmini 步骤；详情页与核验步骤列表共用，避免两处数据源不一致。 */
+function useMiniSteps() {
+  const [steps, setSteps] = useState<MiniStepRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [source, setSource] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    const poll = async () => {
+      let nextSteps: MiniStepRecord[] = [];
+      let nextSource = "";
+      try {
+        if (window.electronAPI?.miniStepsSnapshot) {
+          const r = await window.electronAPI.miniStepsSnapshot();
+          if (!r.ok) throw new Error(r.error || "读取失败");
+          nextSteps = (r.steps || []) as MiniStepRecord[];
+          nextSource = r.source || "";
+        } else {
+          const r = await api.getMiniSteps();
+          nextSteps = (r.steps || []) as MiniStepRecord[];
+        }
+        if (!alive) return;
+        setSteps(nextSteps);
+        setSource(nextSource);
+        setError("");
+      } catch (e) {
+        if (alive) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (alive) {
+          setLoading(false);
+          const running = nextSteps.some((s) => s.status === "running");
+          timer = window.setTimeout(poll, running ? 700 : 2000);
+        }
+      }
+    };
+    void poll();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, []);
+
+  return { steps, loading, error, source };
+}
+
+/** 原版结果区里的 CINSIDEmini 实时执行记录（只读，执行仍由 dock 控制）。 */
+function MiniRunResults({ steps, loading, error, source }: ReturnType<typeof useMiniSteps>) {
+  const [autoFollow, setAutoFollow] = useState(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const signatureRef = useRef("");
+
+  const runningCount = steps.filter((s) => s.status === "running").length;
+  const okCount = steps.filter((s) => s.status === "ok").length;
+  const errCount = steps.filter((s) => s.status === "error").length;
+  const pendingCount = Math.max(0, steps.length - okCount - errCount - runningCount);
+  const isRunning = runningCount > 0;
+
+  useEffect(() => {
+    const sig = steps.map((s) => [s.id, s.status, s.last_error, s.last_result].join("|")).join("||");
+    if (sig === signatureRef.current) return;
+    signatureRef.current = sig;
+    if (!autoFollow) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [steps, autoFollow]);
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-slate-100 px-2 py-1.5">
+        <span className={[
+          "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold",
+          isRunning ? "bg-indigo-100 text-indigo-700" : errCount ? "bg-rose-100 text-rose-700" : "bg-emerald-100 text-emerald-700",
+        ].join(" ")}>
+          {isRunning && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+          {isRunning ? "正在执行" : errCount ? "有步骤失败" : okCount ? "最近执行已完成" : "等待执行"}
+        </span>
+        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-semibold text-slate-500">共 {steps.length}</span>
+        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700">成功 {okCount}</span>
+        <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[9px] font-semibold text-rose-700">失败 {errCount}</span>
+        {runningCount > 0 && <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-700">运行 {runningCount}</span>}
+        {pendingCount > 0 && <span className="rounded bg-slate-50 px-1.5 py-0.5 text-[9px] text-slate-500">待执行 {pendingCount}</span>}
+        <label className="ml-auto flex cursor-pointer items-center gap-1 text-[9px] text-slate-400" title="新步骤或状态变化时自动滚动到最后一条">
+          <input type="checkbox" className="h-2.5 w-2.5 accent-indigo-600" checked={autoFollow} onChange={(e) => setAutoFollow(e.target.checked)} />
+          跟随最新
+        </label>
+      </div>
+
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          setAutoFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 36);
+        }}
+        className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2"
+      >
+        {loading && <div className="py-8 text-center text-[11px] text-slate-400">正在读取 mini 步骤…</div>}
+        {!loading && error && <div className="rounded-lg bg-rose-50 px-3 py-2 text-[11px] text-rose-600">读取失败：{error}</div>}
+        {!loading && !error && steps.length === 0 && (
+          <div className="flex h-full min-h-[140px] flex-col items-center justify-center text-center text-[11px] leading-5 text-slate-400">
+            <MousePointerClick className="mb-2 h-7 w-7 text-slate-300" />
+            还没有 mini 步骤
+            <span>在 CINSIDEmini 里右键网页元素，或点击「依次执行」后，进度和结果会显示在这里。</span>
+          </div>
+        )}
+        {steps.map((s, idx) => {
+          const status = s.status || "pending";
+          const action = MINI_ACTION_LABELS[String(s.action || "")] || String(s.action || "步骤");
+          const title = s.label || s.selector || `${action} ${idx + 1}`;
+          const detail = s.last_error || s.last_result || (status === "running" ? "正在执行…" : "尚未执行");
+          return (
+            <div
+              key={String(s.id || idx)}
+              className={[
+                "rounded-lg border px-2.5 py-2 transition-colors",
+                status === "running" ? "border-indigo-300 bg-indigo-50/70"
+                  : status === "error" ? "border-rose-200 bg-rose-50/60"
+                  : status === "ok" ? "border-emerald-100 bg-emerald-50/35"
+                  : "border-slate-200 bg-white/60",
+              ].join(" ")}
+            >
+              <div className="flex items-center gap-2">
+                <span className="flex h-5 min-w-5 flex-none items-center justify-center rounded bg-slate-900/90 px-1 text-[9px] font-bold text-white">{idx + 1}</span>
+                <span className="flex-none rounded bg-white/80 px-1.5 py-0.5 text-[9px] font-bold text-indigo-600 ring-1 ring-slate-200">{action}</span>
+                <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-slate-700" title={title}>{title}</span>
+                <span className="flex flex-none items-center gap-1 text-[9px] font-semibold">
+                  {status === "running" && <><Loader2 className="h-3 w-3 animate-spin text-indigo-500" /><span className="text-indigo-600">执行中</span></>}
+                  {status === "ok" && <><CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" /><span className="text-emerald-600">成功</span></>}
+                  {status === "error" && <><XCircle className="h-3.5 w-3.5 text-rose-500" /><span className="text-rose-600">失败</span></>}
+                  {status === "pending" && <><Circle className="h-3 w-3 text-slate-300" /><span className="text-slate-400">待执行</span></>}
+                </span>
+              </div>
+              <div className="mt-1 flex items-start gap-2 pl-7">
+                <div className={[
+                  "min-w-0 flex-1 break-words text-[10px] leading-4",
+                  s.last_error ? "text-rose-600" : s.last_result ? "text-slate-500" : "text-slate-400",
+                ].join(" ")} title={s.selector || ""}>
+                  {detail}
+                </div>
+                <span className="w-14 flex-none pt-0.5 text-right text-[9px] tabular-nums text-slate-400">{formatMiniTime(s.last_run_at)}</span>
+              </div>
+              {(s.excel_col || s.row_index) && (
+                <div className="mt-1 pl-7 text-[9px] text-slate-400">
+                  Excel {s.excel_col || "—"}{s.excel_col_name ? ` · ${s.excel_col_name}` : ""}{s.row_index ? ` · 第 ${s.row_index} 行` : ""}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {source && <div className="shrink-0 truncate border-t border-slate-100 px-2 py-1 text-[8px] text-slate-300" title={source}>实时读取自 mini 步骤记录</div>}
+    </div>
+  );
 }
 
 function MatchIcon({ match }: { match: FieldMatch }) {
@@ -1164,8 +1350,13 @@ function ReportTab({
   const localCardDragCountRef = useRef(0);
   /** 提取元素面板开关：默认关闭，下栏右侧一般只显示「文件处理」+「字段对比」两个面板 */
   const [showExtractPanel, setShowExtractPanel] = useState(false);
-  /** 字段对比面板模式开关：true=步骤设置版，false=结果显示版 */
-  const [fieldSetupMode, setFieldSetupMode] = useState(false);
+  /** 字段对比面板模式开关：true=步骤设置版，false=结果显示版。
+   *  独立 mini 默认展示步骤列表，让 dock 里记录的步骤直接出现在字段对比中。 */
+  const [fieldSetupMode, setFieldSetupMode] = useState(IS_MINI_ENTRY);
+  /** 字段对比主视图：核验 / CINSIDEmini 实时执行记录。 */
+  const [fieldView, setFieldView] = useState<"loop" | "mini">("loop");
+  const miniSnapshot = useMiniSteps();
+  const miniSteps = miniSnapshot.steps;
   /** 步骤分组（默认关闭）：不勾选时所有 STEP 按顺序直排为单一列表；勾选后切回「前置设置/审查映射/过程点击/提取元素/收尾点击」分组视图 */
   const [stepGrouping, setStepGrouping] = useState(false);
   /** 文件处理面板模式开关：true=步骤设置版，false=结果显示版 */
@@ -2454,6 +2645,9 @@ function ReportTab({
       note: c.note,
     }));
     fieldContent = <SingleCompareTable rows={rows} />;
+  } else if (miniSteps.length > 0) {
+    // 没有 LOOP 核验报告时，结果页也展示 mini 同步记录，避免字段对比区域仍是空状态。
+    fieldContent = <MiniRunResults {...miniSnapshot} />;
   } else {
     fieldContent = (
       <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 text-[11px] text-slate-400">
@@ -3416,6 +3610,8 @@ function ReportTab({
     active?: boolean;
     /** 提取元素：已保存=绿点 / 草稿=黄点 */
     dotCls?: string;
+    /** 来自独立 CINSIDEmini 的只读步骤，不参与 LOOP 执行/删除 */
+    miniStatus?: string;
     onClick?: () => void;
     onEnter?: () => void;
     onCtx?: (e: React.MouseEvent) => void;
@@ -3557,7 +3753,26 @@ function ReportTab({
       });
     });
 
-    // 按设置时间排序（同时间戳按录入先后），再重编 1..N 连续序号
+    // 6) CINSIDEmini 步骤：只读同步到核验步骤列表。
+    // 不转换成 PickedMark / FieldMapping，因此不会被原版 LOOP 当成可执行配置。
+    miniSteps.forEach((s, idx) => {
+      const action = MINI_ACTION_LABELS[String(s.action || "")] || String(s.action || "步骤");
+      const label = s.label || s.selector || `${action} ${idx + 1}`;
+      const status = s.status || "pending";
+      push({
+        key: `mini:${s.id || idx}`,
+        ts: Number(s.created_at || s.last_run_at || 0) || 0,
+        typeLabel: action,
+        body: label,
+        note: "MINI",
+        isLatest: false,
+        miniStatus: status,
+        title: `MINI · ${label}${s.last_error ? `（${s.last_error}）` : s.last_result ? `（${s.last_result}）` : ""}；点击查看执行详情`,
+        onClick: () => { setFieldView("mini"); },
+      });
+    });
+
+    // 按设置时间排序（同时间戳按录入先后），再重编 1..N 连续序号。
     out.sort((a, b) => (a.ts === b.ts ? a.seq - b.seq : a.ts - b.ts));
     return out.map((s, i) => ({ ...s, no: i + 1 }));
   };
@@ -3571,7 +3786,9 @@ function ReportTab({
         <div className="flex w-full items-center gap-1.5 rounded-lg bg-slate-50/60 px-2 py-1.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-slate-200 text-[10px] font-bold leading-none text-slate-500">?</span>
           <span className="min-w-0 flex-1 text-[11px] font-medium leading-tight text-slate-400">
-            还没有步骤：右键网页输入框绑定 LOOP 列（循环起点），或点上方「点击按钮（Tab 切换前置/过程/收尾）/ 步骤按钮（Shift+Tab 切换录入/审查）」开始录制
+            {miniSnapshot.loading
+              ? "正在读取 MINI 步骤…"
+              : "还没有步骤：在 CINSIDEmini 里右键网页元素，或在这里录制 LOOP 步骤"}
           </span>
         </div>
       ) : (
@@ -3614,6 +3831,9 @@ function ReportTab({
                 </span>
               )}
               {s.dotCls && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${s.dotCls}`} />}
+              {s.miniStatus === "ok" && <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />}
+              {s.miniStatus === "error" && <XCircle className="h-3 w-3 shrink-0 text-rose-500" />}
+              {s.miniStatus === "running" && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-indigo-500" />}
             </div>
             {s.del && (
               <button
@@ -4083,6 +4303,44 @@ function ReportTab({
           </div>
         )}
       </div>
+
+      {/* CINSIDEmini 同步记录（只读；与上方 LOOP 配置分开，避免误执行/误删除） */}
+      {miniSteps.length > 0 && (
+        <div className="shrink-0" data-mini-step-group>
+          <div className="mb-0 flex items-center gap-1.5 border-b-2 border-indigo-100 pb-1.5 text-[11px] font-bold text-slate-700">
+            <Layers className="h-3.5 w-3.5 text-indigo-500" />
+            MINI 步骤
+            <span className="rounded-full bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-600">{miniSteps.length}</span>
+            <span className="ml-auto text-[9px] font-normal text-slate-400">来自边缘 dock · 只读</span>
+          </div>
+          <div className="flex flex-col gap-1 pt-1.5">
+            {miniSteps.map((s, idx) => {
+              const status = s.status || "pending";
+              const action = MINI_ACTION_LABELS[String(s.action || "")] || String(s.action || "步骤");
+              const label = s.label || s.selector || `${action} ${idx + 1}`;
+              return (
+                <div
+                  key={`mini-group:${s.id || idx}`}
+                  onClick={() => { setFieldView("mini"); }}
+                  className={`${stepCardCls} cursor-pointer hover:bg-indigo-50`}
+                  title={`${s.last_error || s.last_result || "查看执行详情"}（点击打开 MINI 详情）`}
+                >
+                  <span className={`${stepNoCls} bg-indigo-600`}>{idx + 1}</span>
+                  <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
+                    <span className="shrink-0 text-[10px] font-bold text-indigo-600">{action}</span>
+                    <span className="shrink-0 rounded bg-indigo-50 px-1 text-[8px] font-semibold text-indigo-500">MINI</span>
+                    <span className="min-w-0 truncate text-[11px] font-medium leading-tight text-slate-700">{label}</span>
+                    {status === "ok" && <CheckCircle2 className="ml-auto h-3 w-3 shrink-0 text-emerald-500" />}
+                    {status === "error" && <XCircle className="ml-auto h-3 w-3 shrink-0 text-rose-500" />}
+                    {status === "running" && <Loader2 className="ml-auto h-3 w-3 shrink-0 animate-spin text-indigo-500" />}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* 底部操作行：清空步骤 / 保存为LOOP / 执行 —— 面板最右下方，收尾点击之下 */}
       {(onRefresh || onRequestSaveLoop || onDirectRun) && (
         <div className="flex shrink-0 items-center justify-end gap-1.5 pt-2">
@@ -4176,8 +4434,31 @@ function ReportTab({
           <div className="glass-frame flex shrink-0 items-center gap-1.5 border-b px-2 py-1 text-[11px] font-semibold text-slate-700">
             <Table2 className="h-3.5 w-3.5 text-slate-500 shrink-0" />
             <span className="shrink-0">字段对比</span>
+            <div className="ml-1 flex shrink-0 items-center gap-0.5 rounded bg-slate-100/80 p-0.5" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => setFieldView("loop")}
+                className={[
+                  "rounded px-1.5 py-0.5 text-[9px] font-semibold transition-colors",
+                  fieldView === "loop" ? "bg-white text-slate-800 shadow-sm" : "text-slate-400 hover:text-slate-600",
+                ].join(" ")}
+              >
+                核验
+              </button>
+              <button
+                type="button"
+                onClick={() => { setFieldView("mini"); setFieldSetupMode(false); }}
+                className={[
+                  "rounded px-1.5 py-0.5 text-[9px] font-semibold transition-colors",
+                  fieldView === "mini" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-400 hover:text-indigo-500",
+                ].join(" ")}
+                title="查看 CINSIDEmini 步骤的实时进度与执行结果"
+              >
+                MINI
+              </button>
+            </div>
             {/* 步骤分类开关（默认不勾选）：不勾选=所有 STEP 按顺序直排；勾选=按前置设置/审查映射/过程点击/提取元素/收尾点击分组 */}
-            {fieldSetupMode && (
+            {fieldSetupMode && fieldView === "loop" && (
               <label
                 className="ml-1 flex shrink-0 cursor-pointer select-none items-center gap-1 rounded px-1 py-0.5 text-[9px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700"
                 title="勾选后按「前置设置 / 审查映射 / 过程点击 / 提取元素 / 收尾点击」分组显示；不勾选则所有步骤按顺序直排"
@@ -4192,10 +4473,10 @@ function ReportTab({
                 分类
               </label>
             )}
-            {!fieldSetupMode && headerBadges && (
+            {!fieldSetupMode && headerBadges && fieldView === "loop" && (
               <span className="ml-1 flex shrink-0 items-center gap-1">{headerBadges}</span>
             )}
-            {onSaveToBatch && fieldSetupMode && (
+            {onSaveToBatch && fieldSetupMode && fieldView === "loop" && (
               <button
                 onClick={() => { if (!running) onSaveToBatch?.(); }}
                 disabled={running}
@@ -4213,7 +4494,7 @@ function ReportTab({
                 设置卡片流
               </button>
             )}
-            {onRequestApplyLoop && fieldSetupMode && (
+            {onRequestApplyLoop && fieldSetupMode && fieldView === "loop" && (
               <button
                 onClick={() => { if (!running) onRequestApplyLoop?.(); }}
                 disabled={running}
@@ -4229,7 +4510,7 @@ function ReportTab({
                 应用LOOP
               </button>
             )}
-            {onRequestSaveLoop && !fieldSetupMode && (
+            {onRequestSaveLoop && !fieldSetupMode && fieldView === "loop" && (
               <button
                 onClick={(e) => { e.stopPropagation(); if (!running) onRequestSaveLoop(); }}
                 disabled={running || !canSaveLoop}
@@ -4245,7 +4526,7 @@ function ReportTab({
                 保存为LOOP
               </button>
             )}
-            {onExportExcel && !fieldSetupMode && (
+            {onExportExcel && !fieldSetupMode && fieldView === "loop" && (
               <button
                 onClick={(e) => { e.stopPropagation(); if (!exportingExcel) onExportExcel(); }}
                 disabled={exportingExcel}
@@ -4264,6 +4545,7 @@ function ReportTab({
                 fieldSetupMode
                   ? "bg-slate-900 text-white shadow-sm"
                   : "text-slate-400 hover:bg-slate-100 hover:text-slate-600",
+                fieldView === "mini" ? "invisible pointer-events-none" : "",
               ].join(" ")}
               title={fieldSetupMode ? "切换到结果显示" : "切换到步骤设置"}
             >
@@ -4271,7 +4553,11 @@ function ReportTab({
               {fieldSetupMode ? "设置" : "结果"}
             </button>
           </div>
-          {fieldSetupMode ? (
+          {fieldView === "mini" ? (
+            <div className="min-h-0 flex-1 min-w-[200px]">
+              <MiniRunResults {...miniSnapshot} />
+            </div>
+          ) : fieldSetupMode ? (
             stepGrouping ? (
               <div className="min-h-0 flex-1 min-w-[200px] overflow-y-auto overflow-x-hidden">{fieldSetupContent}</div>
             ) : (

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, Download, Film, FolderOpen, Loader2, Maximize2, Minus, Moon, Package, Palette, Plus, RefreshCw, RotateCcw, Save, Settings2, ShieldCheck, Sun, Target, X, XCircle, Zap } from "lucide-react";
 import { api } from "../api/client";
+import { BACKEND_ORIGIN } from "../lib/backendOrigin";
 import type { AppSettings, DepsStatus, GpuInfo } from "../types";
 import AppearanceSection from "./AppearanceSection";
 
@@ -218,9 +219,12 @@ export default function SettingsModal({ initial, onClose, onSaved, onScaleChange
       mirror: "",
     });
 
+    const isMiniQuery =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mini") === "1";
     const apiHost =
-      typeof window !== "undefined" && window.electronAPI && !window.location.hostname
-        ? "http://localhost:8000"
+      typeof window !== "undefined" && window.electronAPI && (!window.location.hostname || isMiniQuery)
+        ? BACKEND_ORIGIN
         : "";
 
     // 尝试 SSE 流式下载；如果失败（旧后端/网络问题），回退到 POST 同步下载

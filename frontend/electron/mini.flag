@@ -1,0 +1,2 @@
+CINSIDEmini standalone build marker.
+主进程启动时检测到本文件（resources/mini.flag）即默认以 CINSIDEmini 形态运行。

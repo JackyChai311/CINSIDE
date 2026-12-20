@@ -1,7 +1,7 @@
 {
   "name": "cinside-frontend",
   "private": true,
-  "version": "0.9.2",
+  "version": "0.9.3",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -9,10 +9,13 @@
     "preview": "vite preview",
     "preelectron:dev": "node scripts/dev-clean.cjs",
     "electron:dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "electron:mini": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && electron . --cinside-mini\"",
     "build:backend": "cd /d ..\\backend && .venv\\Scripts\\pyinstaller.exe cinside-backend.spec --clean --noconfirm",
+    "build:backend:mini": "cd /d ..\\backend && .venv\\Scripts\\pyinstaller.exe cinside-backend-mini.spec --clean --noconfirm --distpath dist-mini --workpath build-mini",
     "build:backend:mac": "cd ../backend && .venv/bin/pyinstaller cinside-backend.spec --clean --noconfirm",
     "electron:build": "npm run build && npm run build:backend && electron-builder --publish never",
     "electron:build:portable": "npm run build && npm run build:backend && electron-builder --win portable --publish never",
+    "electron:build:mini": "npm run build && npm run build:backend:mini && electron-builder --config electron-builder.mini.yml --win portable --publish never",
     "electron:build:mac": "npm run build && npm run build:backend:mac && electron-builder --mac --publish never",
     "publish:oss": "python scripts/publish-oss.py",
     "publish:oss:dry": "python scripts/publish-oss.py --dry-run",
@@ -62,7 +65,12 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "!electron/mini.flag",
       "../assets/**/*"
+    ],
+    "asarUnpack": [
+      "electron/mini-native-host.ps1",
+      "electron/excel-cell-info.ps1"
     ],
     "extraResources": [
       {
@@ -70,7 +78,9 @@
         "to": "assets",
         "filter": [
           "app-icon.ico",
-          "app-icon.png"
+          "app-icon.png",
+          "app-icon.svg",
+          "app-icon-dark.svg"
         ]
       },
       {

@@ -40,6 +40,7 @@ class CDPTarget:
         self.title: str = raw.get("title") or ""
         self.url: str = raw.get("url") or ""
         self.ws_url: str = raw.get("webSocketDebuggerUrl") or ""
+        self.parent_id: str = raw.get("parentId") or ""
 
     def __repr__(self) -> str:  # pragma: no cover - 调试用
         return f"<CDPTarget {self.type} {self.url[:60]!r}>"
@@ -134,12 +135,16 @@ class CDPPage:
 
     def __init__(self, target: CDPTarget, timeout: float = 20.0):
         self.target = target
+        # 跨域 iframe 调试目标通过 parentId 归属到标签页；控制台回传/步骤仍按顶层标签归档。
+        self.parent_id = str(getattr(target, "parent_id", "") or "")
         self.timeout = timeout
         self._ws = None
         self._ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
         self._connected_at = 0.0
+        # 事件监听器：CDP 事件通知（无 id 的消息）按方法名分发给已注册回调
+        self._listeners: dict[str, list] = {}
 
     # ---------- 生命周期 ----------
 
@@ -206,7 +211,16 @@ class CDPPage:
                     continue
                 mid = msg.get("id")
                 if mid is None:
-                    continue  # 事件通知，暂不消费
+                    # 事件通知：分发给已注册的监听器（如 Runtime.consoleAPICalled）
+                    method = msg.get("method")
+                    params = msg.get("params") or {}
+                    if method and method in self._listeners:
+                        for cb in list(self._listeners[method]):
+                            try:
+                                cb(params)
+                            except Exception:
+                                pass
+                    continue
                 fut = self._pending.pop(int(mid), None)
                 if fut and not fut.done():
                     if "error" in msg:
@@ -223,6 +237,17 @@ class CDPPage:
                     fut.set_exception(CDPError(f"CDP 连接中断：{e}"))
             self._pending.clear()
             self._ws = None
+
+    # ---------- 事件 ----------
+
+    def add_listener(self, method: str, callback) -> None:
+        """注册 CDP 事件监听器（如 Runtime.consoleAPICalled）。"""
+        self._listeners.setdefault(method, []).append(callback)
+
+    def remove_listener(self, method: str, callback) -> None:
+        lst = self._listeners.get(method)
+        if lst and callback in lst:
+            lst.remove(callback)
 
     # ---------- 命令 ----------
 

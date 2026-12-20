@@ -141,7 +141,6 @@ export default function DeskTaskBoard({
   const [localDocs, setLocalDocs] = useState<Partial<Record<"left" | "right", { name: string; url: string }>>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [answering, setAnswering] = useState<Record<string, string>>({});
   // 主聊天框：当前选中的卡片（点卡片切换讨论记录）；空 = 自动跟随运行中/最新卡片
   const [activeChatId, setActiveChatId] = useState("");
   const [chatEntries, setChatEntries] = useState<HarnessTranscriptEntry[]>([]);
@@ -1015,12 +1014,6 @@ export default function DeskTaskBoard({
                 task={t}
                 active={activeChatTask?.id === t.id}
                 onSelect={() => setActiveChatId(t.id)}
-                answerDraft={answering[t.id] || ""}
-                onAnswerDraft={(v) => setAnswering((prev) => ({ ...prev, [t.id]: v }))}
-                onAnswer={(text2) => {
-                  setAnswering((prev) => ({ ...prev, [t.id]: "" }));
-                  void act(() => api.harnessQueueAnswer(t.id, text2));
-                }}
                 onCancel={() => void act(() => api.harnessQueueCancel(t.id))}
                 onDiscard={() => void act(() => api.harnessQueueDiscard(t.id))}
               />
@@ -1491,9 +1484,6 @@ function TaskCard({
   task,
   active = false,
   onSelect,
-  answerDraft,
-  onAnswerDraft,
-  onAnswer,
   onCancel,
   onDiscard,
 }: {
@@ -1502,9 +1492,6 @@ function TaskCard({
   active?: boolean;
   /** 点击卡片：主聊天框切换到该卡片的讨论记录 */
   onSelect?: () => void;
-  answerDraft: string;
-  onAnswerDraft: (v: string) => void;
-  onAnswer: (text: string) => void;
   onCancel: () => void;
   onDiscard: () => void;
 }) {
@@ -1672,25 +1659,9 @@ function TaskCard({
           <div className="text-[9.5px] leading-relaxed text-amber-900 dark:text-amber-200">
             {task.ask.question}
           </div>
-          <div className="mt-1 flex flex-wrap gap-1">
-            {task.ask.options.map((o) => (
-              <button
-                key={o}
-                onClick={() => onAnswer(o)}
-                className="rounded-full bg-white px-1.5 py-[1px] text-[9px] text-amber-800 ring-1 ring-amber-300 hover:bg-amber-100 dark:bg-white/10 dark:text-amber-200 dark:ring-amber-400/30"
-              >
-                {o}
-              </button>
-            ))}
-            <input
-              value={answerDraft}
-              onChange={(e) => onAnswerDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && answerDraft.trim()) onAnswer(answerDraft.trim());
-              }}
-              placeholder="或直接回答…"
-              className="min-w-0 flex-1 rounded-full bg-white px-1.5 py-[1px] text-[9px] ring-1 ring-amber-300 focus:outline-none dark:bg-white/10 dark:text-slate-100 dark:ring-amber-400/30"
-            />
+          {/* 选项与回答只在主聊天框里操作；小卡片仅提示，点击卡片即切到该对话 */}
+          <div className="mt-0.5 text-[9px] text-amber-600/80 dark:text-amber-300/70">
+            点卡片到主聊天框回答 →
           </div>
         </div>
       )}

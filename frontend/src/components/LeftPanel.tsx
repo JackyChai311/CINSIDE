@@ -2,7 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type
 import {
   Activity,
   AlertTriangle,
-  Bot,
+  Zap,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -25,10 +25,9 @@ import {
 import type { AnalysisSegment, ApplicantRecord, BatchResult, BatchStatus, Overall, VerificationStep } from "../types";
 import { OVERALL_LABELS } from "../types";
 import { api } from "../api/client";
-import { BACKEND_ORIGIN } from "../lib/backendOrigin";
+import { BACKEND_ORIGIN, IS_MINI_ENTRY } from "../lib/backendOrigin";
 import { type AISphereState } from "./AISphere";
 import ExecutionBubbles from "./ExecutionBubbles";
-import PluginPanel from "./PluginPanel";
 
 const SKILL_DRAG_MIME = "application/x-cinside-skill-id";
 
@@ -401,8 +400,14 @@ export default function LeftPanel({
     }
   }, [setCheck]);
 
-  // 启动序列：短暂展示 HI USER → 真实检查 → 结果确认页（等待用户选择）
+  // 启动序列：短暂展示 HI USER → 真实检查 → 结果确认页（等待用户选择）。
+  // 独立 CINSIDEmini 只需要右键步骤能力，不使用 OCR / Python 依赖，
+  // 且它的后端端口与原版不同，不能在这里弹原版「3 项未就绪」阻断界面。
   useEffect(() => {
+    if (IS_MINI_ENTRY) {
+      setBootPhase(3);
+      return;
+    }
     let cancelled = false;
     const t = setTimeout(async () => {
       if (cancelled) return;
@@ -711,8 +716,8 @@ export default function LeftPanel({
                   : "text-slate-500 hover:bg-white/60 hover:text-slate-700",
               ].join(" ")}
             >
-              <Bot className="h-3.5 w-3.5" />
-              体外循环
+              <Zap className="h-3.5 w-3.5" />
+              CINSIDEmini
             </button>
           </div>
           {/* Tab 内容 */}
@@ -767,8 +772,26 @@ export default function LeftPanel({
               <div ref={logEndRef} />
             </div>
           ) : (
-            <div className="min-h-0 flex-1 overflow-hidden">
-              <PluginPanel />
+            <div className="min-h-0 flex-1 overflow-auto p-4">
+              <div className="flex h-full flex-col items-center justify-center text-center">
+                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 shadow-lg shadow-indigo-200">
+                  <Zap className="h-6 w-6 text-white" />
+                </div>
+                <div className="text-[13px] font-bold text-slate-800">CINSIDEmini</div>
+                <p className="mt-2 max-w-[240px] text-[11px] leading-5 text-slate-500">
+                  独立轻量小应用：在屏幕边缘挂一个悬浮球，点击展开侧边栏。
+                </p>
+                <p className="mt-1 max-w-[240px] text-[11px] leading-5 text-slate-500">
+                  在站外网页右键任意元素直接选「点击 / 输入 / 选中」，在站外 Excel 选列。
+                </p>
+                <button
+                  onClick={() => window.electronAPI?.dockToggle?.()}
+                  className="mt-4 flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2 text-[12px] font-semibold text-white shadow-md shadow-indigo-200 transition-transform hover:scale-[1.03]"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  开启 CINSIDEmini
+                </button>
+              </div>
             </div>
           )}
         </div>
