@@ -611,7 +611,7 @@ MINI_INJECT_SCRIPT = r"""
   // V3：新增「选中此元素 → 框选」。旧页面已装过 V2 时不能直接 return，
   // 否则不刷新网页就永远没有新菜单；让新版 contextmenu 再注册一次，
   // 新菜单会移除旧菜单，同一事件的旧监听不会 stopImmediatePropagation。
-  var MINI_SCRIPT_VERSION = 6;
+  var MINI_SCRIPT_VERSION = 7;
   if (window.__cinsideMiniInstalledV2 && window.__cinsideMiniScriptVersion === MINI_SCRIPT_VERSION) return;
   window.__cinsideMiniInstalledV2 = true;
   // V5 及更早版本检查 ArmedV2；升级时关闭它们，避免新旧两份菜单叠加。
@@ -985,11 +985,9 @@ MINI_INJECT_SCRIPT = r"""
       return it;
     }
 
-    if (isInput) {
-      var inputItem = addItem(reviewMode ? '检查' : '输入', 'input', true, function () {
-        window.__cinsideMiniPost({ kind: 'mini-input', selector: selector, label: getLabel(el), mode: reviewMode ? 'review' : 'entry' });
-      });
-      // 行尾 EXCEL / 网页 来源切换，替代原“（绑定 Excel 列）”长文案
+    // 来源子菜单：EXCEL 列 与 网页元素（选中此元素）两栏，输入与上传文件共用。
+    // opts = { excelHeader, webHeader, emptyWeb, emptyExcel, onPick(isWeb, item) }
+    function attachSourcePicker(item, opts) {
       var sourceKind = 'excel';
       var sourceToggle = document.createElement('span');
       sourceToggle.style.cssText = 'margin-left:auto;display:flex;flex:none;gap:2px;background:#f1f5f9;' +
@@ -1014,20 +1012,20 @@ MINI_INJECT_SCRIPT = r"""
         b.onmouseenter = function (ev) {
           ev.stopPropagation();
           setSource(kind);
-          if (typeof inputItem.__showMiniSources === 'function') inputItem.__showMiniSources(true);
+          if (typeof item.__showMiniSources === 'function') item.__showMiniSources(true);
         };
         sourceToggle.appendChild(b);
       });
       setSource('excel');
-      inputItem.appendChild(sourceToggle);
+      item.appendChild(sourceToggle);
 
-      var origEnter = inputItem.onmouseenter;
-      var origLeave = inputItem.onmouseleave;
+      var origEnter = item.onmouseenter;
+      var origLeave = item.onmouseleave;
       function removeSub() {
         var sm = document.getElementById('cinside-mini-submenu');
         if (sm && sm.parentNode) sm.parentNode.removeChild(sm);
       }
-      inputItem.__showMiniSources = function (force) {
+      item.__showMiniSources = function (force) {
         if (origEnter) origEnter();
         var isWeb = sourceKind === 'web';
         var items = isWeb ? (window.__cinsideMiniPickedEls || []) : (window.__cinsideMiniExcelCols || []);
@@ -1038,12 +1036,12 @@ MINI_INJECT_SCRIPT = r"""
         sub.style.cssText = 'position:fixed;z-index:2147483647;background:#fff;border:1px solid #e2e8f0;' +
           'border-radius:10px;box-shadow:0 8px 24px rgba(15,23,42,.14);padding:4px;min-width:160px;max-width:280px;';
         var sh = document.createElement('div');
-        sh.textContent = isWeb ? '选择网页元素作为来源' : (reviewMode ? '选择 Excel 列作为期望值' : '选择 Excel 列作为输入值');
+        sh.textContent = isWeb ? opts.webHeader : opts.excelHeader;
         sh.style.cssText = 'font-size:10px;color:#94a3b8;padding:5px 10px;font-weight:600;';
         sub.appendChild(sh);
         if (!items.length) {
           var empty = document.createElement('div');
-          empty.textContent = isWeb ? '暂无；先在网页右键「选中此元素」' : '暂无；请先在文件页选择 Excel';
+          empty.textContent = isWeb ? opts.emptyWeb : opts.emptyExcel;
           empty.style.cssText = 'padding:7px 10px;font-size:11px;color:#94a3b8;white-space:nowrap;';
           sub.appendChild(empty);
         }
@@ -1061,26 +1059,12 @@ MINI_INJECT_SCRIPT = r"""
           ci.onclick = function (ev) {
             ev.stopPropagation();
             removeMenu();
-            if (isWeb) {
-              window.__cinsideMiniPost({
-                kind: 'mini-input', selector: selector, label: getLabel(el),
-                mode: reviewMode ? 'review' : 'entry',
-                source: 'web', web_selector: c.selector || '', web_label: c.label || '',
-                web_value: c.value || '', web_target_id: c.target_id || '',
-                web_frame_id: c.frame_id || '', web_frame_url: c.frame_url || '',
-              });
-            } else {
-              window.__cinsideMiniPost({
-                kind: 'mini-input', selector: selector, label: getLabel(el),
-                mode: reviewMode ? 'review' : 'entry',
-                excel_col: c.col, excel_col_name: c.name || '',
-              });
-            }
+            opts.onPick(isWeb, c);
           };
           sub.appendChild(ci);
         });
         document.body.appendChild(sub);
-        var ir = inputItem.getBoundingClientRect();
+        var ir = item.getBoundingClientRect();
         var sr = sub.getBoundingClientRect();
         var left = ir.right + 4;
         if (left + sr.width > window.innerWidth) left = ir.left - sr.width - 4;
@@ -1089,19 +1073,49 @@ MINI_INJECT_SCRIPT = r"""
         sub.onmouseleave = function () {
           setTimeout(function () {
             var sm = document.getElementById('cinside-mini-submenu');
-            if (sm && !sm.matches(':hover') && !inputItem.matches(':hover')) removeSub();
+            if (sm && !sm.matches(':hover') && !item.matches(':hover')) removeSub();
           }, 160);
         };
       };
-      inputItem.onmouseenter = inputItem.__showMiniSources;
-      inputItem.onmouseleave = function () {
+      item.onmouseenter = item.__showMiniSources;
+      item.onmouseleave = function () {
         if (origLeave) origLeave();
         setTimeout(function () {
           var sm = document.getElementById('cinside-mini-submenu');
-          if (sm && !sm.matches(':hover') && !inputItem.matches(':hover')) removeSub();
+          if (sm && !sm.matches(':hover') && !item.matches(':hover')) removeSub();
         }, 200);
       };
     }
+
+    if (isInput) {
+      var inputItem = addItem(reviewMode ? '检查' : '输入', 'input', true, function () {
+        window.__cinsideMiniPost({ kind: 'mini-input', selector: selector, label: getLabel(el), mode: reviewMode ? 'review' : 'entry' });
+      });
+      attachSourcePicker(inputItem, {
+        excelHeader: reviewMode ? '选择 Excel 列作为期望值' : '选择 Excel 列作为输入值',
+        webHeader: '选择网页元素作为来源',
+        emptyWeb: '暂无；先在网页右键「选中此元素」',
+        emptyExcel: '暂无；请先在文件页选择 Excel',
+        onPick: function (isWeb, c) {
+          if (isWeb) {
+            window.__cinsideMiniPost({
+              kind: 'mini-input', selector: selector, label: getLabel(el),
+              mode: reviewMode ? 'review' : 'entry',
+              source: 'web', web_selector: c.selector || '', web_label: c.label || '',
+              web_value: c.value || '', web_target_id: c.target_id || '',
+              web_frame_id: c.frame_id || '', web_frame_url: c.frame_url || '',
+            });
+          } else {
+            window.__cinsideMiniPost({
+              kind: 'mini-input', selector: selector, label: getLabel(el),
+              mode: reviewMode ? 'review' : 'entry',
+              excel_col: c.col, excel_col_name: c.name || '',
+            });
+          }
+        },
+      });
+    }
+
     addItem(isBtn ? '点击此按钮' : '点击此处', 'click', false, function () {
       window.__cinsideMiniPost({
         kind: 'mini-action', action: 'click', selector: selector,
@@ -1134,11 +1148,36 @@ MINI_INJECT_SCRIPT = r"""
     // 执行时按文件页的关键词匹配到本地文件再塞进这个 input。
     var fileInput = nearbyFileInput(el);
     if (fileInput) {
-      addItem('上传文件', 'upload', false, function () {
+      var uploadItem = addItem('上传文件', 'upload', false, function () {
         window.__cinsideMiniPost({
           kind: 'mini-upload', selector: buildSelector(fileInput),
           label: getLabel(el), tag: tag,
         });
+      });
+      // 悬停「上传文件」直接选文件名关键词来源：网页元素（选中此元素）或 Excel 列；
+      // 不选来源直接点「上传文件」仍走侧边栏的「选择关键词来源」菜单。
+      attachSourcePicker(uploadItem, {
+        excelHeader: '选择 Excel 列作为文件名关键词',
+        webHeader: '选择网页元素作为文件名关键词',
+        emptyWeb: '暂无；先在网页右键「选中此元素」',
+        emptyExcel: '暂无；请先在文件页选择 Excel',
+        onPick: function (isWeb, c) {
+          if (isWeb) {
+            window.__cinsideMiniPost({
+              kind: 'mini-upload', selector: buildSelector(fileInput),
+              label: getLabel(el), tag: tag, source: 'web',
+              web_selector: c.selector || '', web_label: c.label || '',
+              web_target_id: c.target_id || '', web_frame_id: c.frame_id || '',
+              web_frame_url: c.frame_url || '',
+            });
+          } else {
+            window.__cinsideMiniPost({
+              kind: 'mini-upload', selector: buildSelector(fileInput),
+              label: getLabel(el), tag: tag, source: 'excel',
+              excel_col: c.col, excel_col_name: c.name || '',
+            });
+          }
+        },
       });
     }
 

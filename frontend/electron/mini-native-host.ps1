@@ -1,4 +1,4 @@
-﻿param(
+﻿﻿param(
   [Parameter(Mandatory = $true)][int]$ChromePid,
   [Parameter(Mandatory = $true)][int]$CdpPort,
   [int]$MainPid = 0
@@ -83,6 +83,9 @@ public static class CinsideMiniNativeHost {
   private static WinEventProc _foreProc;
   private static DateTime _lastExcelNotify = DateTime.MinValue;
   private static IntPtr _lastExcelHwnd = IntPtr.Zero;
+  private static bool _excelWasRunning;
+  private static bool _excelForegroundSeen;
+  private static DateTime _lastExcelProcPoll = DateTime.MinValue;
   private static DateTime _lastMenu = DateTime.MinValue;
   private static DateTime _suppressUntil = DateTime.MinValue;
   private static DateTime _menuOpenedAt = DateTime.MinValue;
@@ -237,6 +240,13 @@ public static class CinsideMiniNativeHost {
         object app = GetExcelApp();
         if (app == null) { result["error"] = "Excel 未运行"; return result; }
         object win = GetExcelWindow(app);
+        if (win == null) {
+          // 窗口没激活时 ActiveWindow 可能为空：退到 Excel 的第一个窗口再试
+          try {
+            object wins = ComGet(app, "Windows");
+            if (Convert.ToInt32(ComGet(wins, "Count")) > 0) win = ComGet(wins, "Item", 1);
+          } catch {}
+        }
         if (win == null) { result["error"] = "没有活动工作簿"; return result; }
         object range = ComCall(win, "RangeFromPoint", x, y);
         if (range == null) { result["error"] = "光标不在表格区域"; return result; }
@@ -254,7 +264,16 @@ public static class CinsideMiniNativeHost {
         } catch {}
 
         if (selectColumn) {
-          try { ComCall(ComGet(range, "EntireColumn"), "Select"); } catch {}
+          // 右键要像点列头一样把这一列选中；Excel 忙/窗口未激活时 Select 可能失败 → 激活后重试一次
+          try { ComCall(ComGet(range, "EntireColumn"), "Select"); }
+          catch (Exception e1) {
+            result["selErr"] = e1.Message;
+            try {
+              ComCall(app, "Activate");
+              ComCall(ComGet(range, "EntireColumn"), "Select");
+              result["selErr"] = "";
+            } catch (Exception e2) { result["selErr"] = result["selErr"] + " / " + e2.Message; }
+          }
         }
 
         object wb = ComGet(app, "ActiveWorkbook");
@@ -362,6 +381,54 @@ public static class CinsideMiniNativeHost {
         return r;
       } catch (Exception e) { r["error"] = e.Message; return r; }
     }
+  }
+
+  // Excel 原生单元格高亮（Interior 填充 + 字体颜色）：审查不一致的格子标红；color 为空 = 清除高亮复原。
+  // 颜色用 6 位 RGB 十六进制（如 FFC7CE），Excel 的 Color 是 BGR 整数，需要转换。
+  private static Dictionary<string, string> ExcelMarkCell(string path, string sheet, string col, int row, string color, string fontColor) {
+    var r = new Dictionary<string, string>();
+    r["ok"] = "0";
+    lock (ExcelLock) {
+      try {
+        object app = GetExcelApp();
+        if (app == null) { r["error"] = "Excel 未运行"; return r; }
+        object wb = GetWorkbook(app, path);
+        if (wb == null) { r["error"] = "工作簿未在 Excel 中打开"; return r; }
+        object ws = GetWorksheet(wb, sheet);
+        int ci = ColumnIndex(col);
+        if (ws == null || ci <= 0 || row <= 0) { r["error"] = "单元格参数无效"; return r; }
+        object cell = ComGet(ws, "Cells", row, ci);
+        object interior = ComGet(cell, "Interior");
+        object fontObj = null;
+        try { fontObj = ComGet(cell, "Font"); } catch {}
+        if (string.IsNullOrEmpty(color)) {
+          // 只清我们自己打的红标（FFC7CE → BGR 0xCEC7FF），不碰用户原有的填充
+          int cur = -1;
+          try { cur = Convert.ToInt32(ComGet(interior, "Color")); } catch {}
+          if (cur == 0xCEC7FF) {
+            ComSet(interior, "Pattern", -4142); // xlNone：去掉填充
+            if (fontObj != null) ComSet(fontObj, "ColorIndex", -4105); // xlColorIndexAutomatic：字体恢复自动色
+          }
+        } else {
+          ComSet(interior, "Color", HexToBgr(color));
+          ComSet(interior, "Pattern", 1); // xlSolid
+          if (fontObj != null && !string.IsNullOrEmpty(fontColor)) ComSet(fontObj, "Color", HexToBgr(fontColor));
+        }
+        r["ok"] = "1";
+        r["row"] = row.ToString();
+        r["col"] = col;
+        return r;
+      } catch (Exception e) { r["error"] = e.Message; return r; }
+    }
+  }
+
+  private static int HexToBgr(string hex) {
+    string s = (hex ?? "").Trim().TrimStart('#');
+    if (s.Length == 3) s = "" + s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+    if (s.Length != 6) return 0;
+    int rgb;
+    if (!int.TryParse(s, System.Globalization.NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rgb)) return 0;
+    return ((rgb & 0xFF) << 16) | (rgb & 0x00FF00) | ((rgb >> 16) & 0xFF);
   }
 
   private static void ComSet(object o, string name, object value) {
@@ -491,23 +558,48 @@ public static class CinsideMiniNativeHost {
     }
   }
 
-  // 前台切换/定时巡检时只取工作簿路径与表名（不做 RangeFromPoint）
+  // 前台切换/定时巡检时上报所有打开的工作簿（含未保存的新工作簿）。
+  // 执行页要能同时显示多个 Excel 条目，不能只报 ActiveWorkbook。
   private static void EmitExcelActive() {
     System.Threading.Tasks.Task.Run(delegate {
       lock (ExcelLock) {
         try {
           object app = GetExcelApp();
           if (app == null) return;
-          object wb = ComGet(app, "ActiveWorkbook");
-          if (wb == null) return;
-          string full = ComStr(wb, "FullName");
-          string file = (full.IndexOf('\\') >= 0 || full.IndexOf('/') >= 0) ? full : "";
-          string name = ComStr(wb, "Name");
-          string sheet = "";
-          try { sheet = ComStr(ComGet(app, "ActiveSheet"), "Name"); } catch {}
+          object wbs = ComGet(app, "Workbooks");
+          if (wbs == null) return;
+          int count = Convert.ToInt32(ComGet(wbs, "Count"));
+          string actFile = "";
+          string actName = "";
+          string actSheet = "";
+          try {
+            object awb = ComGet(app, "ActiveWorkbook");
+            if (awb != null) {
+              string af = ComStr(awb, "FullName");
+              actFile = (af.IndexOf('\\') >= 0 || af.IndexOf('/') >= 0) ? af : "";
+              actName = ComStr(awb, "Name");
+            }
+            try { actSheet = ComStr(ComGet(app, "ActiveSheet"), "Name"); } catch { actSheet = ""; }
+          } catch {}
           var f = new Dictionary<string, string> {
-            { "kind", "excel-active" }, { "file", file }, { "name", name }, { "sheet", sheet },
+            { "kind", "excel-active" },
+            { "file", actFile }, { "name", actName }, { "sheet", actSheet },
           };
+          var items = new List<string>();
+          for (int i = 1; i <= count; i++) {
+            object wb = ComGet(wbs, "Item", i);
+            if (wb == null) continue;
+            string full = ComStr(wb, "FullName");
+            string file = (full.IndexOf('\\') >= 0 || full.IndexOf('/') >= 0) ? full : "";
+            string name = ComStr(wb, "Name");
+            string sheet = "";
+            try { sheet = ComStr(ComGet(wb, "ActiveSheet"), "Name"); } catch { sheet = ""; }
+            // 未保存工作簿没有磁盘路径，用 ~name 作为 key，避免和磁盘文件冲突
+            string key = file.Length > 0 ? file : ("~" + name);
+            items.Add("{\"key\":" + JsonString(key) + ",\"file\":" + JsonString(file)
+              + ",\"name\":" + JsonString(name) + ",\"sheet\":" + JsonString(sheet) + "}");
+          }
+          f["workbooks"] = "[" + string.Join(",", items) + "]";
           SendFields(f);
         } catch {}
       }
@@ -530,6 +622,55 @@ public static class CinsideMiniNativeHost {
       _lastExcelHwnd = hwnd;
       _lastExcelNotify = now;
       EmitExcelActive();
+    } catch {}
+  }
+
+  // 每 0.5s 巡检：Excel 是否还开着窗口 + 前台是否 Excel。
+  // * 没有可见的 Excel 窗口（进程退出，或关了窗口但 EXCEL.EXE 被 COM 引用留在后台）
+  //   → 发 excel-closed，执行页/边缘栏的 Excel 条目要收掉；
+  // * 前台刚切成 Excel → 补报 excel-active（不依赖 SetWinEventHook 事件，漏报也能在 0.5s 内补上）。
+  private static bool ExcelWindowExists() {
+    try {
+      var pids = new HashSet<uint>();
+      foreach (var n in new string[] { "excel", "et", "ket" }) {
+        var ps = System.Diagnostics.Process.GetProcessesByName(n);
+        foreach (var p in ps) {
+          try { pids.Add((uint)p.Id); } catch {}
+          try { p.Dispose(); } catch {}
+        }
+      }
+      if (pids.Count == 0) return false;
+      bool found = false;
+      EnumWindows(delegate(IntPtr h, IntPtr lp) {
+        if (!IsWindowVisible(h)) return true;
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        if (pids.Contains(pid)) { found = true; return false; }
+        return true;
+      }, IntPtr.Zero);
+      return found;
+    } catch { return false; }
+  }
+
+  private static void PollExcelState() {
+    try {
+      var now = DateTime.Now;
+      if ((now - _lastExcelProcPoll).TotalMilliseconds < 500) return;
+      _lastExcelProcPoll = now;
+      bool running = ExcelWindowExists();
+      if (running != _excelWasRunning) {
+        _excelWasRunning = running;
+        if (!running) {
+          _excelForegroundSeen = false;
+          WriteLine("{\"kind\":\"excel-closed\"}");
+        }
+      }
+      bool fgExcel = false;
+      try { fgExcel = IsExcelWindow(GetForegroundWindow()); } catch {}
+      if (fgExcel != _excelForegroundSeen) {
+        _excelForegroundSeen = fgExcel;
+        if (fgExcel) OnForegroundChanged(GetForegroundWindow());
+      }
     } catch {}
   }
 
@@ -568,6 +709,11 @@ public static class CinsideMiniNativeHost {
               var sw = System.Diagnostics.Stopwatch.StartNew();
               System.Threading.Tasks.Task.Run(delegate {
                 var info = ExcelAtPoint(mx, my, true);
+                if (info["ok"] != "1") {
+                  // 偶发取不到光标处单元格（Excel 正忙/正在切表）：稍等再试一次
+                  System.Threading.Thread.Sleep(120);
+                  info = ExcelAtPoint(mx, my, true);
+                }
                 sw.Stop();
                 info["kind"] = "excel-menu";
                 info["x"] = mx.ToString();
@@ -801,12 +947,14 @@ public static class CinsideMiniNativeHost {
       string cmd = ParseString(line, "cmd");
       string id = ParseString(line, "id");
       if (cmd == "quit") { Application.Exit(); return; }
-      if (cmd == "excel-read" || cmd == "excel-write" || cmd == "excel-data") {
+      if (cmd == "excel-read" || cmd == "excel-write" || cmd == "excel-data" || cmd == "excel-mark") {
         // COM 可能因 Excel 正忙而短暂阻塞，放到后台线程，避免卡住鼠标钩子。
         string path = ParseString(line, "path");
         string sheet = ParseString(line, "sheet");
         string col = ParseString(line, "col");
         string value = ParseString(line, "value");
+        string color = ParseString(line, "color");
+        string fontColor = ParseString(line, "font");
         int row = ParseInt(line, "row", 0);
         int limit = ParseInt(line, "limit", 300);
         System.Threading.Tasks.Task.Run(delegate {
@@ -817,7 +965,9 @@ public static class CinsideMiniNativeHost {
           }
           var r = cmd == "excel-read"
             ? ExcelReadCell(path, sheet, col, row)
-            : ExcelWriteCell(path, sheet, col, row, value);
+            : (cmd == "excel-mark"
+              ? ExcelMarkCell(path, sheet, col, row, color, fontColor)
+              : ExcelWriteCell(path, sheet, col, row, value));
           r["kind"] = "excel-result";
           r["id"] = id;
           SendFields(r);
@@ -879,6 +1029,7 @@ public static class CinsideMiniNativeHost {
     var timer = new System.Windows.Forms.Timer { Interval = 120 };
     timer.Tick += delegate {
       PollMenuDismiss();
+      PollExcelState();
       // ChromePid<=0 表示「没有受控 Chrome，只服务 Excel 右键」，
       // 不能拿 0 去 GetProcessById（会抛异常并导致整个钩子退出）。
       if (chromePid > 0) {

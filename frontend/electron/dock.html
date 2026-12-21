@@ -89,7 +89,8 @@
     left: auto; right: 0; border-right: 1px solid rgba(15,23,42,.08); border-left: none;
     border-radius: 0 9px 9px 0; box-shadow: 3px 2px 10px rgba(15,23,42,.07);
   }
-  body.tabs-folded:not(.collapsed-mode):not(.is-switching) #edgeTabRail.has-tabs { display: flex; }
+  body.tabs-folded:not(.collapsed-mode):not(.is-switching) #edgeTabRail.has-tabs,
+  body.mini-mode #edgeTabRail.has-tabs { display: flex; }
   #edgeTabRail.rail-in { animation: edgeRailIn .2s cubic-bezier(.22,1,.36,1) both; }
   #edgeTabRail.rail-out { animation: edgeRailOut .16s ease-in both; }
   @keyframes edgeRailIn {
@@ -102,6 +103,11 @@
   }
   body.edge-left #edgeTabRail.rail-in { animation-name: edgeRailInLeft; }
   body.edge-left #edgeTabRail.rail-out { animation-name: edgeRailOutLeft; }
+  /* 窄条模式贴墙：右靠墙从右侧滑入，左靠墙从左侧滑入 */
+  body.mini-mode:not(.edge-left) #edgeTabRail.rail-in { animation-name: edgeRailInLeft; }
+  body.mini-mode:not(.edge-left) #edgeTabRail.rail-out { animation-name: edgeRailOutLeft; }
+  body.mini-mode.edge-left #edgeTabRail.rail-in { animation-name: edgeRailIn; }
+  body.mini-mode.edge-left #edgeTabRail.rail-out { animation-name: edgeRailOut; }
   @keyframes edgeRailInLeft {
     from { opacity: 0; transform: translateX(10px) scaleY(.85); }
     to { opacity: 1; transform: translateX(0) scaleY(1); }
@@ -150,6 +156,14 @@
   #strip.mode-expand {
     animation: stripExpand .36s cubic-bezier(.22,1,.36,1) both;
   }
+  /* strip → mini：缩小到窄条形状（26px 宽），同时淡出 */
+  #strip.mode-mini {
+    animation: stripMini .30s cubic-bezier(.4,0,.2,1) forwards;
+  }
+  /* mini → strip：从窄条形状放大展开 */
+  #strip.mode-from-mini {
+    animation: stripFromMini .34s cubic-bezier(.22,1,.36,1) both;
+  }
   /* 只保留首尾两帧：中间关键帧会让插值速度不连续，产生"中段停顿"感。
      末帧 = 球：scale(.16667,.07692) 把 240×520 缩成 40×40，
      圆角 72px/156px 经同比例缩放后正好是 12px，与悬浮球完全重合 */
@@ -160,6 +174,16 @@
   @keyframes stripExpand {
     0%   { opacity: .98; transform: scale(.16667,.07692); border-radius: 72px / 156px; }
     100% { opacity: 1; transform: scale(1,1); border-radius: 20px / 20px; }
+  }
+  /* strip → mini：宽高同时等比缩小，末帧缩成小竖条，由 edgeTabRail 接替 */
+  @keyframes stripMini {
+    0%   { opacity: 1; transform: scale(1, 1); border-radius: 20px / 20px; }
+    100% { opacity: 0; transform: scale(.104, .1); border-radius: 20px / 20px; }
+  }
+  /* mini → strip：从小竖条放大到完整面板 */
+  @keyframes stripFromMini {
+    0%   { opacity: 0; transform: scale(.104, .1); border-radius: 20px / 20px; }
+    100% { opacity: 1; transform: scale(1, 1); border-radius: 20px / 20px; }
   }
   /* 切换屏幕侧：先缩小钻进当前靠墙一侧，主进程移窗后从另一侧钻出展开 */
   #strip.flip-out { animation: flipOut .24s cubic-bezier(.5,0,.75,.4) forwards; transform-origin: 100% 50%; }
@@ -564,8 +588,44 @@
   #collapsed .c-dot.err { background: #f43f5e; }
   #collapsed .c-dot.idle { background: #cbd5e1; }
 
+  /* 悬浮球下方展开按钮：水滴/气泡造型 */
+  #ballExpand {
+    position: absolute; top: 42px; left: 50%; transform: translateX(-50%);
+    width: 18px; height: 18px; border-radius: 50% 50% 50% 4px;
+    border: 1px solid rgba(15,23,42,.08);
+    background: #f5f7fa; color: #64748b; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 2px 8px rgba(15,23,42,.10);
+    transition: background .15s, color .15s, transform .15s;
+    -webkit-app-region: no-drag; z-index: 10;
+  }
+  #ballExpand svg { width: 10px; height: 10px; }
+  #ballExpand:hover { background: #eef2ff; color: #6366f1; transform: translateX(-50%) translateY(-1px); }
+  #ballExpand:active { transform: translateX(-50%) scale(.92); }
+
   body.collapsed-mode #strip { display: none; }
   body.collapsed-mode #collapsed { display: flex; }
+
+  /* ===== 窄条模式（mini）：隐藏整个面板，只显示 edgeTabRail 网页图标列 ===== */
+  body.mini-mode #strip { display: none; }
+  /* 窄条贴墙：右靠墙时贴右边，左靠墙时贴左边 */
+  body.mini-mode #edgeTabRail {
+    display: flex !important;
+    top: 4px;
+    max-height: 508px;
+    width: 26px;
+    border: none;
+    border-radius: 8px;
+    background: rgba(255,255,255,.97);
+    box-shadow: 0 2px 10px rgba(15,23,42,.10);
+  }
+  /* 右靠墙：贴右侧（left 自动，right = 0） */
+  body.mini-mode:not(.edge-left) #edgeTabRail { left: auto; right: 2px; }
+  /* 左靠墙：贴左侧 */
+  body.mini-mode.edge-left #edgeTabRail { right: auto; left: 2px; }
+  /* 窄条模式下隐藏收起柄和切换按钮 */
+  body.mini-mode #edgeCollapse,
+  body.mini-mode #edgeFlip { opacity: 0; pointer-events: none; }
   #collapsed.ball-in { animation: ballIn .16s ease-out both; }
   #collapsed.ball-out { animation: ballOut .18s cubic-bezier(.4,0,1,1) both; }
   /* 面板末帧已与球完全同形，只需图标轻微淡入，不做缩放避免跳变 */
@@ -576,6 +636,38 @@
   @keyframes ballOut {
     from { opacity: 1; transform: scale(1); }
     to { opacity: 0; transform: scale(.55); }
+  }
+
+  /* ===== mini ↔ collapsed 过渡 ===== */
+  /* mini → collapsed：窄条缩小淡出，球从窄条位置放大淡入 */
+  #edgeTabRail.rail-to-ball {
+    animation: railToBall .22s cubic-bezier(.4,0,.2,1) forwards;
+  }
+  @keyframes railToBall {
+    0%   { opacity: 1; transform: scale(1, 1); }
+    100% { opacity: 0; transform: scale(.18, .12); }
+  }
+  #collapsed.ball-from-rail {
+    animation: ballFromRail .26s cubic-bezier(.22,1,.36,1) both;
+  }
+  @keyframes ballFromRail {
+    0%   { opacity: 0; transform: scale(.18, .12); }
+    100% { opacity: 1; transform: scale(1, 1); }
+  }
+  /* collapsed → mini：球缩小淡出，窄条从球位置放大滑入 */
+  #collapsed.ball-to-rail {
+    animation: ballToRail .2s cubic-bezier(.4,0,1,1) forwards;
+  }
+  @keyframes ballToRail {
+    0%   { opacity: 1; transform: scale(1, 1); }
+    100% { opacity: 0; transform: scale(.18, .12); }
+  }
+  #edgeTabRail.rail-from-ball {
+    animation: railFromBall .26s cubic-bezier(.22,1,.36,1) both;
+  }
+  @keyframes railFromBall {
+    0%   { opacity: 0; transform: scale(.18, .12); }
+    100% { opacity: 1; transform: scale(1, 1); }
   }
 
   .spinner { width: 18px; height: 18px; border: 2px solid #c7d2fe; border-top-color: #6366f1; border-radius: 50%; animation: spin 0.7s linear infinite; }
@@ -669,12 +761,11 @@
   .page { display: none; }
   .page.active { display: block; }
 
-  /* 工作台卡片固定顺序：执行页 → 文件页 → 步骤记录。
+  /* 工作台卡片固定顺序：执行页 → 步骤记录。
      不再随「有没有步骤」交换顺序或隐藏卡片，避免界面高度和顺序来回跳。 */
   #pageWork.active { display: flex; flex-direction: column; }
   #tabsCard { order: 1; }
-  #excelCard { order: 2; }
-  #stepsCard { order: 3; }
+  #stepsCard { order: 2; }
 
   /* 执行页标题行的小感叹号：悬停看说明 */
   .hint-dot {
@@ -688,7 +779,6 @@
   body.theme-dark .hint-dot:hover { border-color: #4f46e5; background: #312e81; color: #a5b4fc; }
 
   /* 步骤卡使用紧凑标题行；列表内部滚动，不挤占底部导航 */
-  #excelCard.is-flash { box-shadow: 0 0 0 2px rgba(99,102,241,.45), 0 10px 24px rgba(99,102,241,.18); }
   #stepsCard { flex: none; margin-bottom: 4px; }
   #stepsCard .c-header { padding: 6px 11px; }
   #stepsCard .c-icon { width: 22px; height: 22px; }
@@ -794,90 +884,204 @@
   #importSkillStatus.ok { color: #059669; }
   #importSkillStatus.err { color: #e11d48; }
 
-  /* ===== 暗色主题 ===== */
+  /* ===== 暗色主题：深墨底 + 细描边浮层卡 + 低饱和靛紫点缀（浅色主题保持不变） ===== */
   body.theme-dark {
-    --dark-card: #1e293b; --dark-border: #334155; --dark-text: #e2e8f0;
-    --dark-sub: #94a3b8; --dark-input: #0f172a;
+    color-scheme: dark;
+    --dk-surface: rgba(255,255,255,.042);
+    --dk-surface-2: rgba(255,255,255,.075);
+    --dk-line: rgba(255,255,255,.07);
+    --dk-line-2: rgba(255,255,255,.13);
+    --dk-text: #e8ecf5;
+    --dk-text-2: #9aa3b8;
+    --dk-text-3: #6b7388;
+    --dk-accent: #a5b4fc;
+    --dk-accent-soft: rgba(129,140,248,.15);
   }
-  body.theme-dark #strip { background: rgba(15,23,42,.985); border-color: rgba(148,163,184,.16); }
-  body.theme-dark .header { border-bottom-color: rgba(148,163,184,.14); }
-  body.theme-dark .header .title h1 { color: #e2e8f0; }
-  body.theme-dark .header .title p { color: #64748b; }
-  body.theme-dark .header .logo { background: #1e293b; border-color: #334155; }
+  body.theme-dark #strip {
+    background:
+      radial-gradient(120% 70% at 50% -12%, rgba(99,102,241,.18), transparent 62%),
+      linear-gradient(180deg, #161927 0%, #0c0e15 100%);
+    border-color: rgba(255,255,255,.08);
+    box-shadow: 0 18px 46px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.06);
+  }
+  body.theme-dark .header { border-bottom-color: rgba(255,255,255,.06); }
+  body.theme-dark .header .title h1 { color: var(--dk-text); letter-spacing: .2px; }
+  body.theme-dark .header .title p { color: var(--dk-text-3); }
+  body.theme-dark .header .logo {
+    background: rgba(255,255,255,.06);
+    border-color: rgba(255,255,255,.09);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.08);
+  }
   body.theme-dark .header .logo img { content: url("../../assets/app-icon-dark.svg"); }
-  body.theme-dark #collapsed { background: #1e293b; border-color: #334155; }
+  body.theme-dark .header .close-btn { color: #5f687c; }
+  body.theme-dark .header .close-btn:hover { background: rgba(244,63,94,.14); color: #fb7185; }
+  body.theme-dark #collapsed {
+    background: linear-gradient(160deg, #1a1e2c 0%, #12141d 100%);
+    border-color: rgba(255,255,255,.10);
+    box-shadow: 0 10px 26px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.06);
+  }
   body.theme-dark #collapsed .c-logo img { content: url("../../assets/app-icon-dark.svg"); }
-  body.theme-dark #collapsed .c-dot { border-color: #1e293b; }
-  body.theme-dark .card { background: #1e293b; border-color: #334155; }
-  body.theme-dark .card .c-header { border-bottom-color: rgba(148,163,184,.13); }
+  body.theme-dark #collapsed .c-dot { border-color: #141722; }
+  body.theme-dark .card {
+    background: var(--dk-surface);
+    border: 1px solid var(--dk-line);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.035), 0 8px 22px rgba(0,0,0,.20);
+  }
+  body.theme-dark .card .c-header { border-bottom-color: rgba(255,255,255,.06); }
   body.theme-dark .card.is-collapsed .c-header { border-bottom-color: transparent; }
-  body.theme-dark .card-fold { color: #64748b; }
-  body.theme-dark .card-fold:hover { background: #0f172a; color: #a5b4fc; }
-  body.theme-dark .card .c-title { color: #e2e8f0; }
-  body.theme-dark .card .c-icon { background: #0f172a; color: #94a3b8; }
-  body.theme-dark .card .c-count { background: #0f172a; color: #94a3b8; }
-  body.theme-dark .card .c-empty { color: #64748b; }
-  body.theme-dark .btn { background: transparent; border-color: #475569; color: #94a3b8; }
-  body.theme-dark .btn.solid { background: linear-gradient(135deg,#312e81,#4c1d95); border-color: #4338ca; color: #c7d2fe; }
+  body.theme-dark .card-fold { color: #6b7388; }
+  body.theme-dark .card-fold:hover { background: rgba(255,255,255,.07); color: var(--dk-accent); }
+  body.theme-dark .card .c-title { color: var(--dk-text); }
+  body.theme-dark .card .c-icon { background: rgba(255,255,255,.06); color: #9aa3b8; }
+  body.theme-dark .card .c-count { background: rgba(255,255,255,.07); color: #b3bccf; }
+  body.theme-dark .card .c-empty { color: #5f687c; }
+  body.theme-dark .hint-dot { border-color: rgba(255,255,255,.10); background: var(--dk-surface); color: #9aa3b8; }
+  body.theme-dark .hint-dot:hover { border-color: rgba(129,140,248,.5); background: var(--dk-accent-soft); color: var(--dk-accent); }
+  body.theme-dark .btn { background: var(--dk-surface); border: 1px solid var(--dk-line); color: #9aa3b8; }
+  body.theme-dark .btn:hover { border-color: rgba(129,140,248,.45); color: var(--dk-accent); background: rgba(129,140,248,.10); }
+  body.theme-dark .btn.solid { background: rgba(129,140,248,.15); border: 1px solid rgba(129,140,248,.32); color: var(--dk-accent); }
   body.theme-dark .btn.primary {
-    background: linear-gradient(135deg,#4f46e5,#7c3aed);
-    border-color: #6366f1; color: #eef2ff;
-    box-shadow: 0 4px 12px rgba(79,70,229,.28);
+    background: linear-gradient(135deg, #6366f1 0%, #7c5cf4 60%, #8b5cf6 100%);
+    border: 1px solid rgba(165,180,252,.35); color: #f2f4ff;
+    box-shadow: 0 6px 18px -6px rgba(99,102,241,.65), inset 0 1px 0 rgba(255,255,255,.18);
   }
-  body.theme-dark .btn.primary:hover { border-color: #818cf8; filter: brightness(1.08); }
-  body.theme-dark .pick-item:hover { background: #263449; border-color: #475569; }
-  body.theme-dark .pick-item.checked, body.theme-dark .tab-sub-head.pick-item.checked { background: #312e81; border-color: #4f46e5; }
-  body.theme-dark .pick-item .tt { color: #cbd5e1; }
-  body.theme-dark .pick-item .uu, body.theme-dark .pick-item .sample { color: #64748b; }
-  body.theme-dark .pick-item .col-badge { background: #312e81; color: #a5b4fc; }
-  body.theme-dark .col-menu { background: #1e293b; border-color: #334155; }
-  body.theme-dark .col-menu .cm-item:hover { background: #312e81; }
-  body.theme-dark .col-menu .cm-item .t { color: #cbd5e1; }
-  body.theme-dark .col-menu .cm-item:hover .t { color: #a5b4fc; }
-  body.theme-dark .tab-sub { background: #1e293b; border-color: #334155; }
-  body.theme-dark .tab-sub-body { border-top-color: #334155; }
-  body.theme-dark .tab-sub-body .tab-url { color: #64748b; }
-  body.theme-dark .step-item { background: rgba(15,23,42,.55); }
-  body.theme-dark .step-item .s-label { color: #cbd5e1; }
-  body.theme-dark .step-item .s-sub { color: #64748b; }
-  body.theme-dark .status-bar .txt { color: #64748b; }
-  body.theme-dark .main-nav { border-top-color: rgba(148,163,184,.14); }
-  body.theme-dark .nav-btn:hover { background: #1e293b; }
-  body.theme-dark .nav-btn.active { background: #312e81; color: #a5b4fc; }
-  body.theme-dark .cred-item, body.theme-dark .fav-item { background: #1e293b; border-color: #334155; }
-  body.theme-dark .cred-name, body.theme-dark .fav-name { color: #e2e8f0; }
-  body.theme-dark .cred-host, body.theme-dark .fav-host, body.theme-dark .cred-line { color: #94a3b8; }
-  body.theme-dark .tool-add input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
-  body.theme-dark .theme-seg { background: #0f172a; }
-  body.theme-dark .theme-seg button.active { background: #1e293b; color: #a5b4fc; }
-  body.theme-dark .settings-title { color: #64748b; }
-  body.theme-dark .opt-text { color: #cbd5e1; }
-  body.theme-dark .opt-hint { color: #64748b; }
-  body.theme-dark .panel-divider { background: #334155; }
-  body.theme-dark .import-label { color: #94a3b8; }
-  body.theme-dark #skillCode { background: #0f172a; border-color: #334155; color: #cbd5e1; }
+  body.theme-dark .btn.primary:hover { box-shadow: 0 8px 22px -6px rgba(99,102,241,.8), inset 0 1px 0 rgba(255,255,255,.22); }
+  body.theme-dark .guide {
+    background: linear-gradient(160deg, #1b1f31 0%, #131624 100%);
+    border: 1px solid rgba(129,140,248,.26);
+    box-shadow: 0 12px 30px -14px rgba(99,102,241,.55), inset 0 1px 0 rgba(255,255,255,.05);
+  }
+  body.theme-dark .guide h3 { color: #dfe3ff; }
+  body.theme-dark .guide p { color: #9aa3c0; }
+  body.theme-dark .guide button {
+    background: linear-gradient(135deg, #6366f1 0%, #7c5cf4 60%, #8b5cf6 100%);
+    box-shadow: 0 6px 18px -6px rgba(99,102,241,.65), inset 0 1px 0 rgba(255,255,255,.18);
+  }
+  body.theme-dark .guide button:hover { box-shadow: 0 8px 22px -6px rgba(99,102,241,.8), inset 0 1px 0 rgba(255,255,255,.22); }
+  body.theme-dark .step-item { background: rgba(255,255,255,.04); box-shadow: inset 0 0 0 1px rgba(255,255,255,.045); }
+  body.theme-dark .step-item.status-ok { background: rgba(16,185,129,.10); box-shadow: inset 0 0 0 1px rgba(16,185,129,.22); }
+  body.theme-dark .step-item.status-error { background: rgba(244,63,94,.10); box-shadow: inset 0 0 0 1px rgba(244,63,94,.25); }
+  body.theme-dark .step-item .s-label { color: #d5dbe9; }
+  body.theme-dark .step-item .s-sub { color: #6f7890; }
+  body.theme-dark .step-item .s-err { color: #fb7185; }
+  body.theme-dark .step-item .s-act { box-shadow: inset 0 1px 0 rgba(255,255,255,.20), 0 2px 6px rgba(0,0,0,.25); }
+  body.theme-dark .step-item .s-run, body.theme-dark .step-item .s-rm, body.theme-dark .step-item .s-bind { color: #7d8699; }
+  body.theme-dark .step-item .s-run:hover, body.theme-dark .step-item .s-bind:hover { background: rgba(129,140,248,.16); color: var(--dk-accent); }
+  body.theme-dark .step-item .s-rm:hover { background: rgba(244,63,94,.14); color: #fb7185; }
+  body.theme-dark .pick-item:hover { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.09); }
+  body.theme-dark .pick-item.checked, body.theme-dark .tab-sub-head.pick-item.checked { background: rgba(99,102,241,.16); border-color: rgba(129,140,248,.42); }
+  body.theme-dark .pick-item .tt { color: #d5dbe9; }
+  body.theme-dark .pick-item .uu, body.theme-dark .pick-item .sample { color: #6f7890; }
+  body.theme-dark .pick-item .col-badge { background: rgba(129,140,248,.18); color: var(--dk-accent); }
+  body.theme-dark .pick-item .cb { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.18); }
+  body.theme-dark .pick-item.checked .cb { background: #6366f1; border-color: #6366f1; }
+  body.theme-dark .pick-item.row-picked { background: rgba(16,185,129,.10); border-color: rgba(16,185,129,.3); }
+  body.theme-dark .pick-item .fav { background: rgba(255,255,255,.06); }
+  body.theme-dark .col-menu {
+    background: #171a26; border-color: rgba(255,255,255,.09);
+    box-shadow: 0 18px 44px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4);
+  }
+  body.theme-dark .col-menu .cm-head { color: #6f7890; }
+  body.theme-dark .col-menu .cm-item:hover { background: rgba(129,140,248,.15); }
+  body.theme-dark .col-menu .cm-item .t { color: #d5dbe9; }
+  body.theme-dark .col-menu .cm-item:hover .t { color: var(--dk-accent); }
+  body.theme-dark .tab-item .tab-dup { background: rgba(255,255,255,.08); color: #9aa3b8; }
+  body.theme-dark .tab-item.checked .tab-dup { background: rgba(129,140,248,.25); color: var(--dk-accent); }
+  body.theme-dark .tab-item .tab-go { color: #5f687c; }
+  body.theme-dark .tab-item:hover .tab-go { color: var(--dk-accent); background: rgba(129,140,248,.15); }
+  body.theme-dark .tab-sub { background: rgba(255,255,255,.035); border-color: rgba(255,255,255,.06); }
+  body.theme-dark .tab-sub.checked { border-color: rgba(129,140,248,.36); }
+  body.theme-dark .tab-sub-head .tab-chev { color: #5f687c; }
+  body.theme-dark .tab-sub-head .tab-chev:hover { color: var(--dk-accent); background: rgba(129,140,248,.15); }
+  body.theme-dark .tab-sub.open .tab-chev { color: var(--dk-accent); }
+  body.theme-dark .tab-sub-body { border-top-color: rgba(255,255,255,.06); }
+  body.theme-dark .tab-sub-body .tab-url { color: #6f7890; }
+  body.theme-dark .tab-sub-body .tab-activate { background: rgba(129,140,248,.14); border-color: rgba(129,140,248,.3); color: var(--dk-accent); }
+  body.theme-dark .tab-sub-body .tab-activate:hover { background: rgba(129,140,248,.22); }
+  body.theme-dark .exec-excel .fx { background: rgba(16,185,129,.16); color: #6ee7b7; }
+  body.theme-dark .exec-excel .tag-mini { background: rgba(16,185,129,.14); color: #6ee7b7; }
+  body.theme-dark .main-nav { border-top-color: rgba(255,255,255,.06); }
+  body.theme-dark .nav-btn { color: #6f7890; }
+  body.theme-dark .nav-btn:hover { background: rgba(255,255,255,.05); color: var(--dk-accent); }
+  body.theme-dark .nav-btn.active {
+    color: var(--dk-accent);
+    background: linear-gradient(180deg, rgba(99,102,241,.24), rgba(99,102,241,.10));
+    box-shadow: inset 0 0 0 1px rgba(129,140,248,.28);
+  }
+  body.theme-dark .nav-btn.active svg { filter: drop-shadow(0 0 6px rgba(129,140,248,.5)); }
+  body.theme-dark .cred-item, body.theme-dark .fav-item { background: var(--dk-surface); border-color: var(--dk-line); }
+  body.theme-dark .cred-item:hover, body.theme-dark .fav-item:hover { border-color: rgba(129,140,248,.4); }
+  body.theme-dark .cred-name, body.theme-dark .fav-name { color: var(--dk-text); }
+  body.theme-dark .cred-host, body.theme-dark .fav-host, body.theme-dark .cred-line { color: #8b93a8; }
+  body.theme-dark .mini-icon-btn { color: #7d8699; }
+  body.theme-dark .mini-icon-btn:hover { background: rgba(129,140,248,.16); color: var(--dk-accent); }
+  body.theme-dark .mini-icon-btn.danger:hover { background: rgba(244,63,94,.16); color: #fb7185; }
+  body.theme-dark .fav-open { background: rgba(129,140,248,.16); color: var(--dk-accent); }
+  body.theme-dark .tool-add input { background: rgba(255,255,255,.045); border-color: var(--dk-line); color: var(--dk-text); }
+  body.theme-dark .tool-add input:focus { border-color: rgba(129,140,248,.6); background: rgba(255,255,255,.06); box-shadow: 0 0 0 3px rgba(99,102,241,.16); }
+  body.theme-dark .theme-seg { background: rgba(255,255,255,.05); }
+  body.theme-dark .theme-seg button { color: #7d8699; }
+  body.theme-dark .theme-seg button.active {
+    background: rgba(255,255,255,.10); color: var(--dk-accent);
+    box-shadow: 0 1px 3px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.08);
+  }
+  body.theme-dark .settings-title { color: #6f7890; }
+  body.theme-dark .opt-text { color: #d5dbe9; }
+  body.theme-dark .opt-hint { color: #6f7890; }
+  body.theme-dark .opt-check { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.18); }
+  body.theme-dark .panel-divider { background: rgba(255,255,255,.07); }
+  body.theme-dark .import-label { color: #9aa3b8; }
+  body.theme-dark #skillCode { background: rgba(255,255,255,.04); border-color: var(--dk-line); color: var(--dk-text); }
   body.theme-dark .skill-import {
-    background: linear-gradient(150deg, #171c33 0%, #1e1b3a 55%, #241634 100%);
-    border-color: #3730a3;
+    background: linear-gradient(155deg, #1a1d30 0%, #16182a 55%, #1b1730 100%);
+    border-color: rgba(129,140,248,.22);
   }
-  body.theme-dark .skill-head .skill-title { color: #e0e7ff; }
-  body.theme-dark .skill-head .skill-sub { color: #818cf8; }
-  body.theme-dark #skillCode:focus { border-color: #6366f1; background: #0b1120; box-shadow: 0 0 0 3px rgba(99,102,241,.18); }
-  body.theme-dark #skillCode::placeholder { color: #64748b; }
-  body.theme-dark .fmt-chip { color: #a5b4fc; background: rgba(99,102,241,.16); border-color: rgba(99,102,241,.28); }
+  body.theme-dark .skill-head .skill-title { color: #e0e4ff; }
+  body.theme-dark .skill-head .skill-sub { color: #8b93c9; }
+  body.theme-dark #skillCode:focus { border-color: rgba(129,140,248,.6); background: rgba(255,255,255,.06); box-shadow: 0 0 0 3px rgba(99,102,241,.18); }
+  body.theme-dark #skillCode::placeholder { color: #6b7388; }
+  body.theme-dark .fmt-chip { color: var(--dk-accent); background: rgba(129,140,248,.14); border-color: rgba(129,140,248,.25); }
   body.theme-dark #importSkillStatus.ok { color: #34d399; }
   body.theme-dark #importSkillStatus.err { color: #fb7185; }
-  body.theme-dark #cardPanel { background: #1e293b; border-color: #334155; }
-  body.theme-dark .guide { background: linear-gradient(135deg,#1e1b4b,#2e1065); border-color: #4338ca; }
-  body.theme-dark .guide h3 { color: #c7d2fe; }
-  body.theme-dark .guide p { color: #a5b4fc; }
-  body.theme-dark .excel-controls select, body.theme-dark .excel-controls input { background: #0f172a; border-color: #334155; color: #cbd5e1; }
-  body.theme-dark #edgeCollapse, body.theme-dark #edgeFlip { background: #1e293b; border-color: #334155; color: #94a3b8; }
-  body.theme-dark #edgeTabRail { background: #1e293b; border-color: #334155; }
-  body.theme-dark .edge-tab:hover { background: #263449; }
-  body.theme-dark .edge-tab.active { background: #312e81; box-shadow: inset 0 0 0 1px #4f46e5; }
-  body.theme-dark .edge-tab .edge-tab-fallback { background: #0f172a; color: #94a3b8; }
-  body.theme-dark .empty-tip { color: #64748b; }
+  body.theme-dark #cardPanel { background: #171a26; border-color: rgba(255,255,255,.09); }
+  body.theme-dark #toast {
+    background: rgba(23,26,38,.98); border-color: rgba(255,255,255,.09); color: #c6cddd;
+    box-shadow: 0 14px 34px rgba(0,0,0,.55), 0 1px 3px rgba(0,0,0,.4);
+  }
+  body.theme-dark #toast .t-icon { background: rgba(129,140,248,.18); color: var(--dk-accent); }
+  body.theme-dark #toast.info .t-icon { background: rgba(255,255,255,.08); color: #9aa3b8; }
+  body.theme-dark #toast.success .t-icon { background: rgba(16,185,129,.16); color: #34d399; }
+  body.theme-dark #toast.error { border-color: rgba(244,63,94,.4); }
+  body.theme-dark #toast.error .t-icon { background: rgba(244,63,94,.16); color: #fb7185; }
+  body.theme-dark #toastClose { color: #6b7388; }
+  body.theme-dark #toastClose:hover { background: rgba(255,255,255,.08); color: #cbd5e1; }
+  body.theme-dark #headerNameMask { background: rgba(4,6,12,.6); }
+  body.theme-dark .header-name-dialog { background: #171a26; border-color: rgba(255,255,255,.09); box-shadow: 0 24px 60px rgba(0,0,0,.6); }
+  body.theme-dark .header-name-kicker { color: var(--dk-accent); }
+  body.theme-dark .header-name-title { color: var(--dk-text); }
+  body.theme-dark .header-name-desc { color: #8b93a8; }
+  body.theme-dark #headerNameInput { background: rgba(255,255,255,.045); border-color: rgba(255,255,255,.10); color: var(--dk-text); }
+  body.theme-dark #headerNameInput:focus { border-color: #818cf8; box-shadow: 0 0 0 3px rgba(99,102,241,.22); }
+  body.theme-dark .header-name-actions button { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.10); color: #9aa3b8; }
+  body.theme-dark .header-name-actions #headerNameSave { background: linear-gradient(135deg,#6366f1,#8b5cf6); border-color: transparent; color: #fff; }
+  body.theme-dark #edgeCollapse, body.theme-dark #edgeFlip {
+    background: linear-gradient(180deg,#1a1e2c,#141722);
+    border-color: rgba(255,255,255,.09); color: #7d8699;
+    box-shadow: -4px 2px 12px rgba(0,0,0,.35);
+  }
+  body.theme-dark #edgeCollapse:hover, body.theme-dark #edgeFlip:hover { color: var(--dk-accent); background: #1f2436; }
+  body.theme-dark #edgeTabRail { background: #141722; border-color: rgba(255,255,255,.09); }
+  body.theme-dark .edge-tab:hover { background: rgba(255,255,255,.08); }
+  body.theme-dark .edge-tab.active { background: rgba(129,140,248,.22); box-shadow: inset 0 0 0 1px rgba(129,140,248,.45); }
+  body.theme-dark .edge-tab .edge-tab-fallback { background: rgba(255,255,255,.07); color: #9aa3b8; }
+  body.theme-dark .edge-tab.edge-excel { background: rgba(16,185,129,.16); color: #6ee7b7; }
+  body.theme-dark .edge-tab.edge-excel:hover { background: rgba(16,185,129,.26); }
+  body.theme-dark .empty-tip { color: #5f687c; }
+  body.theme-dark .spinner { border-color: rgba(129,140,248,.25); border-top-color: #818cf8; }
+  body.theme-dark .body::-webkit-scrollbar-thumb,
+  body.theme-dark .scroll-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,.14); }
+  body.theme-dark .body::-webkit-scrollbar-thumb:hover,
+  body.theme-dark .scroll-list::-webkit-scrollbar-thumb:hover { background: rgba(129,140,248,.5); }
 </style>
 </head>
 <body data-page="pageWork">
@@ -959,47 +1163,7 @@
       </div>
     </div>
 
-    <!-- 站外文件：Excel 数据源 + 素材目录 -->
-    <div class="card nodrag" id="excelCard">
-      <div class="c-header">
-        <div class="c-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></svg></div>
-        <div class="c-title">文件页</div>
-        <div class="c-count" id="excelCount" hidden>—</div>
-      </div>
-      <div class="c-body">
-        <div class="file-dir nodrag" id="fileDirRow">
-          <div class="fd-top">
-            <span class="fd-label">文件目录</span>
-            <button class="fd-btn" id="pickFileDir" title="选择存放 PDF / 图片 / Word 的目录">选择</button>
-          </div>
-          <div class="fd-path" id="fileDirPath">未设置 · 按关键词找文件时需要</div>
-        </div>
-        <div class="excel-controls nodrag" id="excelControls">
-          <select id="excelSheet" title="工作表"></select>
-          <div class="row-box" title="使用第几行的数据">行 <input id="excelRow" type="number" min="2" value="2" /></div>
-        </div>
-        <!-- 按你的要求，文件页暂不展示 Excel 列和单元格内容；数据仍在后台供右键菜单使用。 -->
-        <div id="excelBody" hidden>
-          <div class="c-empty" id="excelEmpty"></div>
-          <div id="excelList" class="scroll-list" style="display:none"></div>
-          <button type="button" class="cols-toggle" id="excelColsToggle" style="display:none"></button>
-        </div>
-        <button class="btn" id="pickExcel">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-          选择 Excel 文件
-        </button>
-        <button class="btn" id="fileCheckStep" title="按关键词在文件目录里找文件，生成一条文件审查步骤">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h9l5 5v11H4z"/><polyline points="8 13 11 16 16 10"/></svg>
-          文件审查
-        </button>
-        <button class="btn" id="newExcel" title="在文件目录里新建一个空白 Excel（A~H 八列，可直接提取写入）">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          新建空白表
-        </button>
-      </div>
-    </div>
-
-    <!-- 步骤记录紧跟网页卡片；有步骤时 Excel 自动让位，折叠步骤后恢复 -->
+    <!-- 步骤记录固定在工作台末尾；首次加步骤只更新计数，不自动展开/滚动 -->
     <div class="card nodrag" id="stepsCard">
       <div class="c-header">
         <div class="c-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="m3 6 1.6 1.6L7.2 5"/><path d="m3 12 1.6 1.6L7.2 11"/><circle cx="4.6" cy="18" r="1.1"/></svg></div>
@@ -1138,6 +1302,10 @@
     <img src="../../assets/app-icon.svg" alt="CINSIDE" draggable="false" />
     <div class="c-dot idle" id="cDot"></div>
   </div>
+  <!-- 悬浮球下方按钮：点击回到窄条（侧边执行页） -->
+  <button id="ballExpand" class="nodrag" title="展开侧边执行页">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+  </button>
 </div>
 
 <script>
@@ -1162,13 +1330,15 @@
     pendingColumn: null,     // 先点了 Excel 列，等待右键输入框
     pickedEls: [],           // 「选中此元素」登记的网页来源（供右键「输入 → 网页」选用）
     webElementsClearedAt: 0, // 清理边界：此前的历史元素不再进入来源菜单，步骤本身保留
-    excelPath: "",
+    excelPath: "",             // 当前活动工作簿的磁盘路径（未保存时为空）
     excelOpen: false,          // 本次会话里用户主动打开过 Excel 才在执行页显示条目
     excelLiveName: "",         // 未保存的新工作簿名（没有磁盘路径时用它展示）
     excelSheets: [],
     excelSheet: "",
     excelHeaderRow: 1,         // 实际表头行；普通表是第 1 行，前面有标题时沿用识别结果
     excelColumns: [],
+    openWorkbooks: [],         // 已打开的工作簿列表 [{key,file,name,sheet}]，执行页/边缘栏按它渲染多条
+    workbookCols: {},          // 会话内见过的各工作簿列：{ file: {file,name,sheet,columns:[{col,name}]} }
     excelPickedCols: [],       // 已勾选为子卡片的 Excel 列（{col,name}）
     excelShowAll: false,       // 列列表：勾选后默认只看已选，需要时才展开全部
     fileDir: "",               // 文件页素材目录（按关键词找 PDF/图片/Word）
@@ -1205,7 +1375,8 @@
   // ---------- 卡片折叠（网页 / 步骤记录） ----------
   var CARD_FOLD_KEYS = {
     tabs: "cinside-mini-fold-tabs",
-    steps: "cinside-mini-fold-steps",
+    // v2：旧值由「首次加步骤自动展开」写过 "0"，升级后默认折叠（想看再点开）
+    steps: "cinside-mini-fold-steps-v2",
   };
 
   function setCardFold(kind, folded) {
@@ -1227,8 +1398,12 @@
 
   function initCardFolds() {
     Object.keys(CARD_FOLD_KEYS).forEach(function (kind) {
-      var folded = false;
-      try { folded = localStorage.getItem(CARD_FOLD_KEYS[kind]) === "1"; } catch (e) {}
+      // 步骤记录默认折叠（只显示计数角标），避免空卡占位、首次加步骤时把文件页顶走
+      var folded = kind === "steps";
+      try {
+        var saved = localStorage.getItem(CARD_FOLD_KEYS[kind]);
+        if (saved !== null) folded = saved === "1";
+      } catch (e) {}
       setCardFold(kind, folded);
       var btn = $(kind + "Fold");
       if (!btn) return;
@@ -1237,8 +1412,7 @@
         var nowFolded = !$(kind + "Card").classList.contains("is-collapsed");
         setCardFold(kind, nowFolded);
         if (kind === "steps") {
-          // 展开/折叠都会改变卡片总高度（折叠时 Excel 会重新出现），
-          // 等布局完成后把步骤标题或操作区带入可视区。
+          // 用户手动展开/折叠会改变卡片总高度，等布局完成后把步骤记录带入可视区。
           requestAnimationFrame(revealStepsCard);
         }
       };
@@ -1333,20 +1507,31 @@
     return s;
   }
 
-  var MODE_CLASSES = "mode-collapse mode-expand";
-  var BALL_CLASSES = "ball-in ball-out";
-  var MODE_MS = { collapsed: 470, strip: 390 };
+  var MODE_CLASSES = "mode-collapse mode-expand mode-mini mode-from-mini";
+  var BALL_CLASSES = "ball-in ball-out ball-from-rail ball-to-rail";
+  var RAIL_CLASSES = "rail-in rail-out rail-to-ball rail-from-ball";
+  var MODE_MS = { collapsed: 470, strip: 390, mini: 390 };
+  // mini ↔ collapsed 直接切换的时长
+  var MINI_BALL_MS = 320;
 
-  // 实际画面所处的形态（body.collapsed-mode 是唯一事实来源）
+  // 实际画面所处的形态（body.collapsed-mode / body.mini-mode 是唯一事实来源）
   function domMode() {
-    return document.body.classList.contains("collapsed-mode") ? "collapsed" : "strip";
+    if (document.body.classList.contains("collapsed-mode")) return "collapsed";
+    if (document.body.classList.contains("mini-mode")) return "mini";
+    return "strip";
   }
 
   function setMode(m) {
     // 自愈：内部状态与画面脱钩时（如异常中断的过渡）以画面为准，避免按钮永久失灵
     var dom = domMode();
-    if (state.mode !== dom) { state.mode = dom; state.switching = false; }
-    if (state.mode === m || state.switching) return;
+    if (state.mode !== dom) {
+      state.mode = dom;
+      state.switching = false;
+      document.body.classList.remove("is-switching");
+    }
+    if (state.mode === m) return;
+    // 正在切换时，允许打断当前过渡（以最新点击为准）
+    if (state.switching) finishMode(state.mode);
     state.switching = true;
     state.pendingMode = m;
     state.seq = (state.seq || 0) + 1;
@@ -1355,11 +1540,15 @@
     // 动画由渲染层单一时间轴驱动，避免主进程分阶段事件延迟导致跳变。
     startModeTransition(m);
     api.setMode(m);
+    // mini ↔ collapsed 直接切换用更短的动画时长
+    var dur = (state.mode === "mini" && m === "collapsed") || (state.mode === "collapsed" && m === "mini")
+      ? MINI_BALL_MS
+      : (MODE_MS[m] || 470);
     // 动画结束立即解锁，不要留额外的“看得到但点不动”窗口。
     setTimeout(function () {
       if (!state.switching || state.pendingMode !== m) return;
       finishMode(m);
-    }, MODE_MS[m]);
+    }, dur);
     // 后台节流等异常情况下的最终兜底。
     setTimeout(function () {
       if (!state.switching || state.pendingMode !== m) return;
@@ -1372,6 +1561,9 @@
     $("collapsed").classList.remove(...BALL_CLASSES.split(" "));
     $("strip").style.display = "";
     $("collapsed").style.display = "";
+    // 清空 edgeTabRail 的动画 class
+    var rail = $("edgeTabRail");
+    if (rail) rail.classList.remove(...RAIL_CLASSES.split(" "));
   }
 
   function syncMouseThrough(e) {
@@ -1388,6 +1580,7 @@
     clearModeAnimations();
     document.body.classList.remove("is-switching");
     document.body.classList.toggle("collapsed-mode", mode === "collapsed");
+    document.body.classList.toggle("mini-mode", mode === "mini");
     if (api.setMouseThrough) api.setMouseThrough(false);
   }
 
@@ -1405,11 +1598,54 @@
   function startModeTransition(mode) {
     var strip = $("strip");
     var ball = $("collapsed");
-    if (mode === "collapsed") {
-      document.body.classList.remove("collapsed-mode");
-      strip.style.display = "flex";
-      restartAnimation(strip, "mode-collapse");
+    var rail = $("edgeTabRail");
+    var from = state.mode; // 动画起始形态
+
+    // 通用：清掉旧 mode class，准备新动画
+    document.body.classList.remove("collapsed-mode", "mini-mode");
+
+    // ---- mini → collapsed：窄条缩小淡出，球从窄条位置放大淡入 ----
+    if (mode === "collapsed" && from === "mini") {
+      strip.style.display = "none";
       ball.style.display = "none";
+      // 窄条缩小淡出
+      if (rail) {
+        rail.classList.remove(...RAIL_CLASSES.split(" "));
+        restartAnimation(rail, "rail-to-ball");
+      }
+      // 球延迟一点从窄条位置放大淡入
+      setTimeout(function () {
+        if (state.pendingMode !== "collapsed") return;
+        document.body.classList.add("collapsed-mode");
+        ball.style.display = "flex";
+        restartAnimation(ball, "ball-from-rail");
+      }, 90);
+      return;
+    }
+
+    // ---- collapsed → mini：球缩小淡出，窄条从球位置放大滑入 ----
+    if (mode === "mini" && from === "collapsed") {
+      strip.style.display = "none";
+      ball.style.display = "flex";
+      restartAnimation(ball, "ball-to-rail");
+      // 窄条延迟一点从球位置放大滑入
+      setTimeout(function () {
+        if (state.pendingMode !== "mini") return;
+        ball.style.display = "none";
+        document.body.classList.add("mini-mode");
+        if (rail) {
+          rail.classList.remove(...RAIL_CLASSES.split(" "));
+          restartAnimation(rail, "rail-from-ball");
+        }
+      }, 110);
+      return;
+    }
+
+    // ---- strip → collapsed：面板缩成球 ----
+    if (mode === "collapsed") {
+      strip.style.display = "flex";
+      ball.style.display = "none";
+      restartAnimation(strip, "mode-collapse");
       setTimeout(function () {
         if (state.pendingMode !== "collapsed" || state.mode === "collapsed") return;
         // 340ms 动画已到末帧（与球完全同形同位），此时换球零跳变
@@ -1420,15 +1656,36 @@
       }, 352);
       return;
     }
-    document.body.classList.remove("collapsed-mode");
+
+    // ---- strip → mini：面板缩成窄条，edgeTabRail 淡入 ----
+    if (mode === "mini") {
+      ball.style.display = "none";
+      strip.style.display = "flex";
+      restartAnimation(strip, "mode-mini");
+      if (rail) {
+        rail.classList.remove(...RAIL_CLASSES.split(" "));
+        restartAnimation(rail, "rail-in");
+      }
+      return;
+    }
+
+    // ---- collapsed → strip / mini → strip：展开回完整面板 ----
     ball.style.display = "none";
     strip.style.display = "flex";
-    restartAnimation(strip, "mode-expand");
+    if (from === "mini") {
+      restartAnimation(strip, "mode-from-mini");
+      if (rail) {
+        rail.classList.remove(...RAIL_CLASSES.split(" "));
+        restartAnimation(rail, "rail-out");
+      }
+    } else {
+      restartAnimation(strip, "mode-expand");
+    }
   }
 
   function onModePhase(data) {
     // 动画已在本地启动；主进程的 done 只作为兜底，避免阶段事件重复触发。
-    var mode = data.mode === "collapsed" ? "collapsed" : "strip";
+    var mode = (data.mode === "collapsed" || data.mode === "mini") ? data.mode : "strip";
     if (data.phase === "done" && state.switching && state.pendingMode === mode) {
       finishMode(mode);
     }
@@ -1531,6 +1788,11 @@
     expand.title = "展开执行页";
     expand.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
     expand.onclick = function () {
+      // 窄条模式下点击箭头 = 收起为悬浮球
+      if (state.mode === "mini" || document.body.classList.contains("mini-mode")) {
+        setMode("collapsed");
+        return;
+      }
       setCardFold("tabs", false);
       switchPage("pageWork");
     };
@@ -1564,11 +1826,13 @@
       b.onclick = function () { activateTab(t); };
       rail.appendChild(b);
     });
-    if (state.excelOpen) {
+    // 每个已打开的工作簿一个 Excel 图标：多开时全部显示
+    state.openWorkbooks.forEach(function (wb) {
       var xls = document.createElement("button");
       xls.type = "button";
       xls.className = "edge-tab edge-excel";
-      xls.title = "Excel · " + (state.excelPath ? excelFileName(state.excelPath) : (state.excelLiveName || "已打开的工作簿")) + "\n点击切换到 Excel";
+      var wbName = wb.file ? excelFileName(wb.file) : (wb.name || "已打开的工作簿");
+      xls.title = "Excel · " + wbName + (wb.sheet ? " · " + wb.sheet : "") + "\n点击切换到 Excel";
       xls.textContent = "X";
       xls.onclick = function () {
         // 边缘栏只负责切换窗口，不能把刚收好的执行页又弹开。
@@ -1579,16 +1843,17 @@
         }
       };
       rail.appendChild(xls);
-    }
+    });
     rail.scrollTop = savedTop;
   }
 
   function renderTabs() {
     state.tabsViewKey = tabsViewSignature();
-    // 执行页 = 网页标签 + （本次已打开 Excel 时）一条 Excel 条目
-    $("tabsCount").textContent = state.tabs.length + (state.excelOpen ? 1 : 0);
+    // 执行页 = 网页标签 + 每个已打开工作簿一条 Excel 条目
+    var excelCount = state.openWorkbooks.length;
+    $("tabsCount").textContent = state.tabs.length + excelCount;
     // 单标签时给步骤列表更多高度；多标签恢复 2.5 项视口。
-    document.body.classList.toggle("single-tab", state.tabs.length === 1 && !state.excelOpen);
+    document.body.classList.toggle("single-tab", state.tabs.length === 1 && excelCount === 0);
     renderEdgeTabs();
     var list = $("tabsList");
     var savedScrollTop = list.scrollTop;
@@ -1600,7 +1865,7 @@
       dupGroups[key] = (dupGroups[key] || 0) + 1;
     });
     list.innerHTML = "";
-    if (!state.tabs.length && !state.excelOpen) {
+    if (!state.tabs.length && !state.openWorkbooks.length) {
       var emptyTip = document.createElement("div");
       emptyTip.className = "c-empty";
       emptyTip.textContent = state.chromeConnected ? "受控 Chrome 里没有网页标签" : "未启动受控 Chrome · 点「启动受控 Chrome」";
@@ -1666,19 +1931,29 @@
       list.appendChild(d);
     });
     list.scrollTop = savedScrollTop;
-    if (state.excelOpen) list.appendChild(buildExecExcelEntry());
+    // 每个已打开的工作簿一条 Excel 条目；列表为空时用当前活动本兜底
+    if (state.openWorkbooks.length) {
+      state.openWorkbooks.forEach(function (wb) { list.appendChild(buildExecExcelEntry(wb)); });
+    } else if (state.excelOpen) {
+      list.appendChild(buildExecExcelEntry());
+    }
     // 新注入的标签需要同步当前可用的 Excel 列
     pushExcelColsToTabs();
     // Excel 条目可能是未连 Chrome 时唯一要展示的内容，同步列表可见性
     renderChromeGuide();
   }
 
-  // 执行页里的 Excel 条目：点击把 Excel 窗口切到网页前面
-  function buildExecExcelEntry() {
+  // 执行页里的 Excel 条目：点击把 Excel 窗口切到网页前面。
+  // wb 为 openWorkbooks 里的一项；省略时用当前活动本（兼容旧调用）。
+  function buildExecExcelEntry(wb) {
     var row = document.createElement("div");
     row.className = "pick-item exec-excel";
-    var liveName = state.excelLiveName || "";
-    row.title = (state.excelPath || liveName || "Excel") + "\n点击用 Excel 打开这个文件";
+    var file = wb ? (wb.file || "") : state.excelPath;
+    var name = wb ? (wb.name || "") : state.excelLiveName;
+    var sheet = wb ? (wb.sheet || "") : state.excelSheet;
+    var isCurrent = wb ? (wb.key === (state.excelPath || ("~" + (state.excelLiveName || "")))) : true;
+    var title = file || name || "Excel";
+    row.title = title + "\n点击用 Excel 打开这个文件";
     var fx = document.createElement("span");
     fx.className = "fx";
     fx.textContent = "X";
@@ -1686,18 +1961,45 @@
     meta.className = "meta";
     var tt = document.createElement("div");
     tt.className = "tt";
-    tt.textContent = "Excel · " + shortT(state.excelPath ? excelFileName(state.excelPath) : (liveName || "已打开的工作簿"), 20);
+    tt.textContent = "Excel · " + shortT(file ? excelFileName(file) : (name || "已打开的工作簿"), 20);
     var uu = document.createElement("div");
     uu.className = "uu";
-    uu.textContent = !state.excelPath
-      ? (liveName ? "新工作簿 · 保存后可读取数据" : "等待读取工作簿…")
-      : ((state.excelSheet ? state.excelSheet + " · " : "") + "第 " + (state.rowIndex || "-") + " 行");
+    var sub;
+    if (!file) {
+      sub = name ? "新工作簿 · 保存后可读取数据" : "等待读取工作簿…";
+    } else {
+      // 非活动本没有行号概念，只展示工作表
+      sub = isCurrent
+        ? ((sheet ? sheet + " · " : "") + "第 " + (state.rowIndex || "-") + " 行")
+        : (sheet || "已打开");
+    }
+    uu.textContent = sub;
     meta.appendChild(tt); meta.appendChild(uu);
     var tag = document.createElement("span");
     tag.className = "tag-mini";
-    tag.textContent = state.excelPath ? "数据" : "未保存";
+    tag.textContent = file ? "数据" : "未保存";
     row.appendChild(fx); row.appendChild(meta); row.appendChild(tag);
-    row.onclick = function () { openExcelFile(); };
+    row.onclick = function () {
+      // 点非活动本：把它切成当前数据源，再聚焦 Excel
+      if (wb && !isCurrent) {
+        if (wb.file) {
+          state.excelPath = wb.file;
+          state.excelSheet = wb.sheet || "";
+          state.excelLiveName = "";
+          try { localStorage.setItem("cinside-mini-excel-path", wb.file); } catch (e) {}
+          loadExcelData(true);
+        } else {
+          state.excelLiveName = wb.name || "";
+          if (state.excelPath) {
+            state.excelPath = "";
+            state.excelSheet = "";
+            try { localStorage.removeItem("cinside-mini-excel-path"); } catch (e) {}
+          }
+        }
+        renderTabs();
+      }
+      openExcelFile();
+    };
     return row;
   }
 
@@ -1835,6 +2137,7 @@
       step.row_index = state.rowIndex;
       state.pendingColumn = null;
       renderExcel();
+      pushExcelColsToTabs();   // 「提取此列」已消费，网页 EXCEL 子菜单恢复全量列
       showToast("已把「" + (col.name || col.col) + "」列绑定到这条" +
         (stepAction === "check" ? "检查" : "输入") + "步骤");
     } else {
@@ -2026,6 +2329,21 @@
     var wr = await miniPost("excel/write", { path: path, sheet: sheet, col: col, row: row, value: value });
     if (wr && wr.ok === false) throw new Error(wr.error || "写入 Excel 失败");
     return { ok: true, live: false };
+  }
+
+  // Excel 两列审查的「不一致」高亮：Excel 原生「突出显示」红色（浅红填充 FFC7CE + 深红字体 9C0006）
+  var EXCEL_MARK_RED = { fill: "FFC7CE", font: "9C0006" };
+
+  // 用 Excel 原生单元格高亮标记一个格子（COM，实时显示在打开的 Excel 里）；color 传空 = 清除高亮。
+  async function markExcelCell(path, sheet, col, row, color, fontColor) {
+    if (!api.excelCom) return false;
+    try {
+      var r = await api.excelCom("mark", {
+        path: path || "", sheet: sheet || "", col: col, row: row,
+        color: color || "", font: fontColor || "",
+      });
+      return !!(r && r.ok);
+    } catch (e) { return false; }
   }
 
   function isNativeStep(s) {
@@ -2396,8 +2714,9 @@
     state.steps.push(step);
     if (!hadSteps) {
       pinStepsCardTop();
-      // 开始记录步骤时自动展开步骤卡，让 Excel 让位；用户手动折叠后不再强行展开。
-      setCardFold("steps", false);
+      // 首次记录步骤时保持折叠（只更新计数角标），不自动展开、不滚动，避免把文件页顶出可视区；
+      // 想看步骤时用户自己点开步骤记录。
+      setCardFold("steps", true);
     }
     renderSteps();
     // 新用过的输入框/文本元素马上进入 Excel 的“写入/审查”来源列表。
@@ -2405,7 +2724,6 @@
     var stepList = $("stepsList");
     if (stepList) stepList.scrollTop = stepList.scrollHeight;
     requestAnimationFrame(function () {
-      revealStepsCard();
       if (stepList) stepList.scrollTop = stepList.scrollHeight;
     });
     return miniPost("steps", step).then(function (d) {
@@ -2527,20 +2845,31 @@
       if (excelCompare) {
         var rowNo = stepRow(s);
         if (!rowNo) throw new Error("请先选择要对比的 Excel 数据行");
-        var expectedCell = await readExcelCell(excelPathOf(s), excelSheetOf(s), s.excel_col, rowNo);
-        var actualCell = await readExcelCell(excelPathOf(s), excelSheetOf(s), s.compare_col, rowNo);
+        // 期望列在工作簿 excel_path；实际值列在 compare_path（跨工作簿对比时是另一本 Excel）
+        var expPath = s.excel_path || state.excelPath || "";
+        var expSheet = s.excel_sheet || state.excelSheet || "";
+        var cmpPath = s.compare_path || expPath;
+        var cmpSheet = s.compare_sheet || (s.compare_path && s.compare_path !== expPath ? "" : expSheet);
+        var expectedCell = await readExcelCell(expPath, expSheet, s.excel_col, rowNo);
+        var actualCell = await readExcelCell(cmpPath, cmpSheet, s.compare_col, rowNo);
         var expectedText = String((expectedCell && expectedCell.value) || "").trim();
         var actualText = String((actualCell && actualCell.value) || "").trim();
-        // 与网页审查一致：空期望值只表示缺失，不把两格都为空判为通过。
-        var pass = !!expectedText && (actualText === expectedText ||
+        // 与网页审查一致：空期望值只表示缺失，不把两格都为空判为通过；实际值为空也算不一致。
+        var pass = !!expectedText && !!actualText && (actualText === expectedText ||
           actualText.indexOf(expectedText) >= 0 || expectedText.indexOf(actualText) >= 0);
         if (!pass) {
+          // 用 Excel 原生高光把这一对不一致的格子标红（期望格 + 实际格，各在自己的工作簿里）
+          await markExcelCell(expPath, expSheet, s.excel_col, rowNo, EXCEL_MARK_RED.fill, EXCEL_MARK_RED.font);
+          await markExcelCell(cmpPath, cmpSheet, s.compare_col, rowNo, EXCEL_MARK_RED.fill, EXCEL_MARK_RED.font);
           var compareMsg = "两列不一致：" + s.excel_col + "「" + expectedText.slice(0, 60) + "」 ↔ " +
             s.compare_col + "「" + actualText.slice(0, 60) + "」";
           if (persist) patchStepLocal(s.id, { status: "error", last_error: compareMsg, last_run_at: Date.now() });
           showToast(compareMsg, "error");
           return false;
         }
+        // 一致：若之前被标红过就清掉（修好后重跑红色会消失；原表自带的其它填充不动）
+        await markExcelCell(expPath, expSheet, s.excel_col, rowNo, "", "");
+        await markExcelCell(cmpPath, cmpSheet, s.compare_col, rowNo, "", "");
         if (persist) patchStepLocal(s.id, {
           status: "ok", last_error: "",
           last_result: "第 " + rowNo + " 行两列一致：" + actualText.slice(0, 120), last_run_at: Date.now(),
@@ -2691,11 +3020,14 @@
     renderSteps();
     // 按当前列表顺序执行；Excel-only 步骤跳过（它只是列配置，已合并到输入步骤）。
     var list = state.steps.slice();
+    // 纯 Excel 两列审查：逐行比对完全部行，不需要每步/每行之间的页面等待
+    var excelOnly = list.length > 0 && list.every(function (x) { return x.action === "check" && !!x.compare_col; });
     var rows = collectLoopRows(list);
     var multi = rows.length > 1;
     setStatus(multi ? ("按行循环 · 共 " + rows.length + " 行") : "开始依次执行…", "on");
     var okCount = 0;
     var failCount = 0;
+    var mismatchCount = 0;
     var stopped = false;
     for (var ri = 0; ri < rows.length && !stopped; ri++) {
       state.runRowIndex = rows[ri];
@@ -2707,16 +3039,20 @@
         setStatus((multi ? "第 " + rows[ri] + " 行 · " : "") +
           "执行 " + (i + 1) + "/" + list.length + " · " + (s.label || s.action), "on");
         var ok = await executeStep(s, true);
+        var isExcelCompare = s.action === "check" && !!s.compare_col;
         if (ok) okCount++;
-        if (!ok) failCount++;
         if (!ok) {
+          failCount++;
+          if (isExcelCompare) mismatchCount++;   // 两列不一致（已在 Excel 标红）是数据结论：继续跑下一行
+        }
+        if (!ok && !isExcelCompare) {
           // 找不到元素通常意味着页面已跳转；继续下一步只会连环失败，先停在这里。
           stopped = true;
           break;
         }
-        await sleep(450);
+        await sleep(isExcelCompare ? 0 : 450);
       }
-      if (!stopped && multi) await sleep(600);
+      if (!stopped && multi && !excelOnly) await sleep(600);
     }
     if (state.stopRequested) stopped = true;
     state.runRowIndex = 0;
@@ -2725,22 +3061,39 @@
     renderSteps();
     // 写入步骤会改写 Excel，跑完重新读一遍，让列预览和行号跟着更新
     if (list.some(function (x) { return x.action === "extract"; })) loadExcelData();
-    var summary = (multi ? "已跑 " + rows.length + " 行 · " : "") + "成功 " + okCount + " 步";
-    setStatus(stopped ? ("已停止 · " + summary) : ("执行完成 · " + summary), failCount ? "err" : "on");
-    showToast(failCount ? "有步骤失败，请按提示检查页面" : (stopped ? "已停止" : "全部步骤执行完成"),
-      failCount ? "error" : "success");
+    var summary = (multi ? "已跑 " + rows.length + " 行 · " : "") + "成功 " + okCount + " 步" +
+      (mismatchCount ? " · 不一致 " + mismatchCount + " 处" : "");
+    setStatus(stopped ? ("已停止 · " + summary) : ("执行完成 · " + summary), (failCount || mismatchCount) ? "err" : "on");
+    showToast(mismatchCount ? ("审查完成：发现 " + mismatchCount + " 处不一致，已在 Excel 中标红")
+      : (failCount ? "有步骤失败，请按提示检查页面" : (stopped ? "已停止" : "全部步骤执行完成")),
+      (failCount || mismatchCount) ? "error" : "success");
   }
 
   // ---------- Excel ----------
+  // 把一本工作簿加入 openWorkbooks（已存在则更新 sheet）
+  function upsertOpenWorkbook(wb) {
+    if (!wb || !wb.key) return;
+    var idx = state.openWorkbooks.findIndex(function (w) { return w.key === wb.key; });
+    if (idx >= 0) {
+      state.openWorkbooks[idx].file = wb.file || state.openWorkbooks[idx].file;
+      state.openWorkbooks[idx].name = wb.name || state.openWorkbooks[idx].name;
+      if (wb.sheet) state.openWorkbooks[idx].sheet = wb.sheet;
+    } else {
+      state.openWorkbooks.push({ key: wb.key, file: wb.file || "", name: wb.name || "", sheet: wb.sheet || "" });
+    }
+    state.excelOpen = state.openWorkbooks.length > 0;
+  }
+
   function pickExcel() {
     api.pickExcelFile().then(function (r) {
       if (!r || !r.ok || !r.path) return;
       state.excelPath = r.path;
-      state.excelOpen = true;
       state.excelSheet = "";
       state.excelPickedCols = [];   // 换文件后列含义不同，清空已选子卡片
+      upsertOpenWorkbook({ key: r.path, file: r.path, name: excelFileName(r.path), sheet: "" });
       pushExcelColsToTabs();
       try { localStorage.setItem("cinside-mini-excel-path", r.path); } catch (e) {}
+      renderTabs();   // 先立刻显示「执行页」的 Excel 条目，不用等 loadExcelData 读完
       loadExcelData();
     }).catch(function (e) { showToast("选择 Excel 失败：" + e.message, "error"); });
   }
@@ -2754,12 +3107,13 @@
     miniPost("excel/new", { dir: state.fileDir, name: "新表格" }).then(function (r) {
       if (!r || r.ok === false) { showToast((r && r.error) || "新建失败", "error"); return; }
       state.excelPath = r.path;
-      state.excelOpen = true;
       state.excelSheet = "";
       state.excelPickedCols = [];
+      upsertOpenWorkbook({ key: r.path, file: r.path, name: r.name || excelFileName(r.path), sheet: "" });
       pushExcelColsToTabs();
       try { localStorage.setItem("cinside-mini-excel-path", r.path); } catch (e) {}
       showToast("已新建 " + (r.name || "新表格.xlsx") + " · 点一列就能提取写入");
+      renderTabs();   // 先立刻显示「执行页」的 Excel 条目，不用等 loadExcelData 读完
       loadExcelData();
     }).catch(function (e) { showToast("新建失败：" + e.message, "error"); });
   }
@@ -2768,8 +3122,6 @@
   function loadExcelData(silent) {
     // 没有磁盘路径但 Excel 里有打开的未保存工作簿：走 COM 读实时内容
     if (!state.excelPath && state.excelLiveName && api.excelCom) {
-      $("excelEmpty").style.display = "";
-      $("excelEmpty").textContent = "正在读取 Excel…";
       return api.excelCom("data", { path: "", sheet: state.excelSheet || "", limit: 300 }).then(function (d) {
         if (!d || d.ok === false) throw new Error((d && d.error) || "读取失败");
         state.excelSheets = d.sheets || [];
@@ -2785,8 +3137,6 @@
       });
     }
     if (!state.excelPath) return Promise.resolve(false);
-    $("excelEmpty").style.display = "";
-    $("excelEmpty").textContent = "正在读取…";
     // 已在 Excel 中打开的磁盘文件也优先 COM：避免 openpyxl 读到旧快照/被占用
     if (api.excelCom) {
       return api.excelCom("data", { path: state.excelPath, sheet: state.excelSheet || "", limit: 300 }).then(function (d) {
@@ -2808,26 +3158,18 @@
     state.excelColumns = (d.columns || []).map(function (c) {
       return { col: c.col, name: c.name || "", headerRow: state.excelHeaderRow };
     });
-    // 始终保留 A~H 空位：UsedRange 可能只包含已命名的 A、B 两列，
-    // 但用户下一步仍可能要给 C~H 的空白列命名。
     var incomingRows = d.rows || [];
-    if (state.excelColumns.length < 8) {
-      var known = {};
-      state.excelColumns.forEach(function (c) { known[c.col] = true; });
-      for (var ci = 1; ci <= 8; ci++) {
-        var letter = excelColumnLetter(ci);
-        if (!known[letter]) state.excelColumns.push({ col: letter, name: "", headerRow: 1 });
-      }
-      state.excelColumns.sort(function (a, b) { return excelColumnIndex(a.col) - excelColumnIndex(b.col); });
-    }
     state.excelRows = incomingRows;
+    // 记下这本工作簿的列：跨工作簿「另一 Excel 列」审查时，另一本工作簿的列也要能选
+    syncWorkbookColsCache();
     // 表头之前为空时，COM 会把第一条数据误识别成表头。命名后重新读取会得到
     // 正确的 header_row；若还停在旧行号，顺势下移到第一条数据，避免覆盖表头。
     if (oldHeaderRow !== state.excelHeaderRow && state.rowIndex === oldHeaderRow) state.rowIndex = 0;
     if (!state.rowIndex || !state.excelRows.some(function (r) { return r.row_index === state.rowIndex; })) {
       state.rowIndex = state.excelRows.length ? state.excelRows[0].row_index : state.excelHeaderRow + 1;
     }
-    $("excelRow").value = state.rowIndex;
+    var rowInput = $("excelRow");
+    if (rowInput) rowInput.value = state.rowIndex;
     try {
       localStorage.setItem("cinside-mini-excel-sheet", state.excelSheet || "");
       localStorage.setItem("cinside-mini-excel-row", String(state.rowIndex || ""));
@@ -2866,6 +3208,7 @@
 
   function renderSheetSelect() {
     var sel = $("excelSheet");
+    if (!sel) return;
     sel.innerHTML = "";
     state.excelSheets.forEach(function (name) {
       var opt = document.createElement("option");
@@ -2873,10 +3216,19 @@
       if (name === state.excelSheet) opt.selected = true;
       sel.appendChild(opt);
     });
-    $("excelControls").classList.toggle("show", state.excelSheets.length > 1);
+    var controls = $("excelControls");
+    if (controls) controls.classList.toggle("show", state.excelSheets.length > 1);
   }
 
   function renderExcel() {
+    // 供主进程在 Excel 里右键时列出现有列名（取不到光标列时的兜底）
+    window.__cinsideMiniExcelCols = state.excelColumns.map(function (c) {
+      return { col: c.col, name: c.name || "" };
+    });
+    syncWorkbookColsCache();
+    window.__cinsideMiniWorkbookCols = menuWorkbookCols();
+    // 文件页已移除：列清单不再渲染（列选择改走 Excel 右键原生菜单）
+    if (!$("excelList")) return;
     renderSheetSelect();
     $("excelCount").textContent = state.excelColumns.length || "—";
     $("excelEmpty").style.display = state.excelColumns.length ? "none" : "";
@@ -2886,10 +3238,6 @@
     list.style.display = state.excelColumns.length ? "" : "none";
     list.innerHTML = "";
     var row = currentExcelRow();
-    // 供主进程在 Excel 里右键时列出现有列名（取不到光标列时的兜底）
-    window.__cinsideMiniExcelCols = state.excelColumns.map(function (c) {
-      return { col: c.col, name: c.name || "" };
-    });
     // 勾选过列就只显示已选的，其余列不再白占空间；需要时点下方按钮展开全部
     var pickedCount = state.excelPickedCols.length;
     var onlyPicked = pickedCount > 0 && !state.excelShowAll;
@@ -2987,10 +3335,50 @@
     return cols.slice(0, 40);
   }
 
+  // 把当前工作簿的列同步进「会话内工作簿列表」，供主进程菜单「另一 Excel 列」跨工作簿选列
+  function syncWorkbookColsCache() {
+    if (!state.excelPath && !state.excelLiveName) return;
+    var wbKey = state.excelPath || ("~" + (state.excelLiveName || ""));
+    state.workbookCols[wbKey] = {
+      key: wbKey,
+      file: state.excelPath || "",
+      name: state.excelPath ? excelFileName(state.excelPath) : (state.excelLiveName || "未保存"),
+      sheet: state.excelSheet || "",
+      columns: state.excelColumns.map(function (c) { return { col: c.col, name: c.name || "" }; }),
+    };
+  }
+
+  // 主进程 Excel 右键菜单（「另一 Excel 列」）用的列清单：当前工作簿列 + 本次会话打开过的其它工作簿列
+  function menuWorkbookCols() {
+    var out = [];
+    var curKey = state.excelPath || ("~" + (state.excelLiveName || ""));
+    var keys = Object.keys(state.workbookCols);
+    var order = [];
+    if (state.workbookCols[curKey]) order.push(curKey);
+    keys.forEach(function (k) { if (k !== curKey) order.push(k); });
+    order.forEach(function (k) {
+      var wb = state.workbookCols[k];
+      if (!wb) return;
+      wb.columns.forEach(function (c) {
+        out.push({
+          col: c.col, name: c.name || "",
+          file: wb.file || "", sheet: wb.sheet || "",
+          wb: wb.name || "", current: k === curKey,
+        });
+      });
+    });
+    return out.slice(0, 80);
+  }
+
   function pushExcelColsToTabs() {
     var cols = availableExcelColumns();
-    window.__cinsideMiniExcelCols = cols;
-    var expr = "window.__cinsideMiniExcelCols = " + JSON.stringify(cols) + ";";
+    window.__cinsideMiniExcelCols = cols;   // 当前工作簿的列（ok=0 兜底菜单用）
+    window.__cinsideMiniWorkbookCols = menuWorkbookCols();   // 主进程「另一 Excel 列」：含其它打开过的工作簿
+    // 网页输入框的 EXCEL 子菜单：已经「提取此列」选定一列时只给这一列（别让每一列都冒出来）
+    var pageCols = state.pendingColumn
+      ? [{ col: state.pendingColumn.col, name: state.pendingColumn.name || "" }]
+      : cols;
+    var expr = "window.__cinsideMiniExcelCols = " + JSON.stringify(pageCols) + ";";
     forEachMiniTarget(function (targetId, frameId) {
       miniPost("evaluate", { target_id: targetId, frame_id: frameId, expression: expr }).catch(function () {});
     });
@@ -3215,10 +3603,13 @@
         value: "",
       };
       patchStepLocal(existing.id, patch);
+      state.pendingColumn = null;   // 已直接绑定到步骤，「提取此列」状态不再占着
+      pushExcelColsToTabs();
       showToast("已把「" + (c.name || c.col) + "」绑定到最近的输入步骤");
       return;
     }
     renderExcel();
+    pushExcelColsToTabs();   // 网页输入框的 EXCEL 子菜单只保留刚提取的这一列
     showToast("已选列「" + (c.name || c.col) + "」· 现在去网页右键输入框");
   }
 
@@ -3320,7 +3711,7 @@
         }).catch(showHeaderWriteError);
       });
     });
-    if (!count) menu.addItem("没有其他列", "请先在文件页选择另一列", closeColMenu);
+    if (!count) menu.addItem("没有其他列", "先在 Excel 里右键另一列", closeColMenu);
     placeMenu(menu, anchor);
   }
 
@@ -3380,6 +3771,20 @@
     }).catch(function (e) { showToast("选择目录失败：" + e.message, "error"); });
   }
 
+  // 文件目录还没选过时，先弹目录选择框；选好（或已有目录）才执行 cb；取消则不继续。
+  function withFileDir(cb) {
+    if (state.fileDir) { cb(); return; }
+    if (!api.pickFolder) { showToast("当前版本不支持选择目录", "info"); return; }
+    api.pickFolder().then(function (r) {
+      if (!r || !r.ok || !r.path) return;   // 用户取消：不落步骤
+      state.fileDir = r.path;
+      try { localStorage.setItem("cinside-mini-file-dir", r.path); } catch (e) {}
+      renderFileDir();
+      showToast("文件目录已设置");
+      cb();
+    }).catch(function (e) { showToast("选择目录失败：" + e.message, "error"); });
+  }
+
   // 通用小菜单（复用列方向菜单样式）
   function menuPanel(headText) {
     closeColMenu();
@@ -3432,7 +3837,7 @@
     if (kind === "excel") {
       var menu = menuPanel("选择 Excel 列");
       if (!state.excelPath && !state.excelLiveName) {
-        menu.addItem("还没有选择 Excel 文件", "先去文件页选择 Excel", closeColMenu);
+        menu.addItem("还没有选择 Excel 文件", "打开 Excel 后右键列头即可选列", closeColMenu);
       } else if (!state.excelColumns.length) {
         menu.addItem("这个文件没有读到列", "确认首行是表头", closeColMenu);
       } else {
@@ -3468,7 +3873,11 @@
 
   // 文件类步骤：upload=把匹配到的文件上传到网页，filecheck=只确认文件存在
   function createFileStep(action, kw, uploadSelector) {
-    if (!state.fileDir) { showToast("先在文件页选择文件目录", "info"); return; }
+    // 还没选择过文件夹位置：先弹目录选择框，选好后再继续落步骤
+    if (!state.fileDir) {
+      withFileDir(function () { createFileStep(action, kw, uploadSelector); });
+      return;
+    }
     var step = {
       id: uid(action),
       action: action,
@@ -3574,9 +3983,37 @@
       return;
     }
     if (msg.kind === "mini-upload") {
-      // 网页上右键「上传文件」：先选关键词来源，再落一条上传步骤
-      showKeywordMenu($("stepsCard") || $("pageWork"), "上传文件 · 选择关键词来源", function (kw) {
-        createFileStep("upload", kw, msg.selector || "");
+      // 还没选择文件目录（文件夹位置）时，先弹目录选择框；选好后继续原有流程。
+      withFileDir(function () {
+        // 网页右键「上传文件」：
+        // 悬停子菜单里已经选好文件名关键词来源（网页元素 / Excel 列）就直接落一条上传步骤；
+        // 直接点「上传文件」没选来源，仍走侧边栏的「选择关键词来源」菜单。
+        if (msg.web_selector) {
+          createFileStep("upload", {
+            source: "web",
+            el: {
+              selector: msg.web_selector,
+              label: msg.web_label || "",
+              target_id: msg.web_target_id || targetId,
+              frame_id: msg.web_frame_id || "",
+              frame_url: msg.web_frame_url || "",
+            },
+            label: msg.web_label || msg.web_selector,
+          }, msg.selector || "");
+          return;
+        }
+        if (msg.excel_col) {
+          ensureExcelColumnName({ col: msg.excel_col, name: msg.excel_col_name || "" }).then(function (readyCol) {
+            if (!readyCol) return;
+            createFileStep("upload", { source: "excel", col: readyCol, label: readyCol.name || readyCol.col }, msg.selector || "");
+          }).catch(function (e) {
+            showToast("写入表头失败：" + (e && e.message ? e.message : e), "error");
+          });
+          return;
+        }
+        showKeywordMenu($("stepsCard") || $("pageWork"), "上传文件 · 选择关键词来源", function (kw) {
+          createFileStep("upload", kw, msg.selector || "");
+        });
       });
       return;
     }
@@ -3671,6 +4108,10 @@
       step.excel_col = excelCol.col;
       step.excel_col_name = excelCol.name || "";
       step.row_index = state.rowIndex;
+      if (state.pendingColumn) {
+        state.pendingColumn = null;   // 已用悬停选列，清掉之前的「提取此列」状态
+        pushExcelColsToTabs();
+      }
     }
     addStep(step).catch(function () {}).then(function () {
       return executeStep(step, true);
@@ -3690,8 +4131,25 @@
   // 这样不用回侧边栏，直接在 Excel 里就能选列。
   function handleExcelActive(p) {
     if (!p) return;
-    // 未保存的新工作簿（如「工作簿1」）没有磁盘路径：执行页照样显示，
-    // 但 openFile/后端读取需要真实文件路径，等用户保存后再次切回 Excel 即可拿到。
+    // 原生钩子上报了全部已打开的工作簿：先更新列表，再按活动本切换数据源。
+    var wbs = Array.isArray(p.workbooks) ? p.workbooks : [];
+    if (wbs.length) {
+      // 用 key 去重合并：钩子每次全量上报，保留已有的列缓存
+      var seen = {};
+      state.openWorkbooks = wbs.filter(function (w) {
+        if (!w || seen[w.key]) return false;
+        seen[w.key] = true;
+        return true;
+      });
+    } else if (p.file || p.name) {
+      // 兼容旧版钩子（没有 workbooks 字段）：按活动本补一条
+      var key = p.file || ("~" + (p.name || ""));
+      var found = state.openWorkbooks.some(function (w) { return w.key === key; });
+      if (!found) state.openWorkbooks.push({ key: key, file: p.file || "", name: p.name || "", sheet: p.sheet || "" });
+    }
+    state.excelOpen = state.openWorkbooks.length > 0;
+
+    // 活动本（p.file / p.name 来自 ActiveWorkbook）作为当前数据源
     var nextPath = String(p.file || "");
     if (!nextPath) {
       state.excelLiveName = String(p.name || "");
@@ -3705,7 +4163,6 @@
         try { localStorage.removeItem("cinside-mini-excel-path"); } catch (e) {}
         renderExcel();
       }
-      state.excelOpen = true;
       renderTabs();
       return;
     }
@@ -3720,11 +4177,27 @@
       state.excelSheet = p.sheet;
       loadExcelData(true);
     }
-    if (!state.excelOpen) state.excelOpen = true;
     renderTabs();
   }
 
   if (api.onExcelActive) api.onExcelActive(handleExcelActive);
+
+  // Excel 全部关闭（原生钩子每 0.5s 巡检进程）：执行页/边缘栏的 Excel 条目同步收掉；
+  // 未保存工作簿的实时内容一并清掉，已保存文件的路径保留，文件页仍以它为数据源。
+  function handleExcelClosed() {
+    if (!state.excelOpen && !state.excelLiveName && !state.openWorkbooks.length) return;
+    state.excelOpen = false;
+    state.openWorkbooks = [];
+    if (!state.excelPath) {
+      state.excelLiveName = "";
+      state.excelColumns = [];
+      state.excelRows = [];
+      state.excelSheets = [];
+      renderExcel();
+    }
+    renderTabs();
+  }
+  if (api.onExcelClosed) api.onExcelClosed(handleExcelClosed);
 
   function handleExcelAction(p) {
     if (!p || !p.col) return;
@@ -3742,7 +4215,7 @@
         state.excelHeaderRow = 1;
         try { localStorage.removeItem("cinside-mini-excel-path"); } catch (e) {}
       }
-      state.excelOpen = true;
+      upsertOpenWorkbook({ key: "~" + state.excelLiveName, file: "", name: state.excelLiveName, sheet: p.sheet || "" });
       if (p.sheet && p.sheet !== state.excelSheet) state.excelSheet = p.sheet;
       // 首次进入/换簿时先加载实时数据，确保 rowIndex 已就绪，步骤不会记成第 0 行
       if (wasSaved || !state.excelColumns.length) ready = loadExcelData(true);
@@ -3750,13 +4223,14 @@
       // 文件页跟着切到这本工作簿/工作表，执行时写的就是它
       state.excelPath = p.file;
       state.excelLiveName = "";
-      state.excelOpen = true;
       state.excelSheet = p.sheet || "";
       state.excelPickedCols = [];
+      upsertOpenWorkbook({ key: p.file, file: p.file, name: p.name || excelFileName(p.file), sheet: p.sheet || "" });
       try { localStorage.setItem("cinside-mini-excel-path", p.file); } catch (e) {}
       ready = loadExcelData(true);
     } else if (p.sheet && p.sheet !== state.excelSheet) {
       state.excelSheet = p.sheet;
+      upsertOpenWorkbook({ key: p.file, file: p.file, name: p.name || excelFileName(p.file), sheet: p.sheet });
       ready = loadExcelData(true);
     }
     Promise.resolve(ready).then(function () {
@@ -3774,6 +4248,7 @@
       }
       if (p.row > headerRow) state.rowIndex = p.row;
       else if (!state.rowIndex || state.rowIndex <= headerRow) state.rowIndex = headerRow + 1;
+      renderTabs();   // openWorkbooks 可能刚更新，刷新执行页/边缘栏条目
       finishExcelAction(p, c);
     });
   }
@@ -3796,10 +4271,17 @@
     }
     if (p.action === "check-excel") {
       var other = p.targetCol || {};
-      var otherCol = { col: String(other.col || ""), name: String(other.name || ""), sheet: c.sheet || "" };
+      var otherCol = {
+        col: String(other.col || ""),
+        name: String(other.name || ""),
+        sheet: String(other.sheet || c.sheet || ""),
+        file: String(other.file || ""),
+      };
+      var otherForeign = !!otherCol.file && otherCol.file !== state.excelPath;
       ensureExcelColumnName(c).then(function (readyCol) {
         if (!readyCol) return null;
-        return ensureExcelColumnName(otherCol).then(function (readyOther) {
+        // 另一本工作簿的列：列名直接取表头里的，不去写它的表头（写表头会落到当前工作簿）
+        return (otherForeign ? Promise.resolve(otherCol) : ensureExcelColumnName(otherCol)).then(function (readyOther) {
           if (!readyOther) return null;
           commitExcelColumnCheckStep(readyCol, readyOther);
           return null;
@@ -3850,11 +4332,13 @@
   }
 
   function commitExcelColumnCheckStep(expectedCol, actualCol) {
+    var crossBook = !!(actualCol.file && actualCol.file !== state.excelPath);
     var step = {
       id: uid("check"),
       action: "check",
       selector: "",
-      label: "审查 · Excel " + expectedCol.col + " ↔ " + actualCol.col,
+      label: "审查 · Excel " + expectedCol.col + " ↔ " + actualCol.col +
+        (crossBook ? "（" + excelFileName(actualCol.file) + "）" : ""),
       tag: "excel",
       value: "",
       source: "excel",
@@ -3871,9 +4355,15 @@
       row_index: state.rowIndex,
       created_at: Date.now(),
     };
+    // 跨工作簿对比：实际值列来自另一本工作簿 → 记下它的路径 / 工作表
+    if (actualCol.file) {
+      step.compare_path = actualCol.file;
+      step.compare_sheet = actualCol.sheet || "";
+    }
     addStep(step).catch(function () {}).then(function () {
       pushExcelColsToTabs();
-      showToast("已添加 Excel 两列审查 · " + expectedCol.col + " ↔ " + actualCol.col);
+      showToast("已添加 Excel 两列审查 · " + expectedCol.col + " ↔ " + actualCol.col +
+        (crossBook ? "（" + excelFileName(actualCol.file) + "）" : ""));
     });
   }
 
@@ -3924,29 +4414,6 @@
   };
   $("refreshTabs").onclick = function () { loadTabs(true); };
   $("clearWebElements").onclick = clearWebElementSources;
-  $("pickExcel").onclick = pickExcel;
-  $("newExcel").onclick = newBlankExcel;
-  $("pickFileDir").onclick = pickFileDir;
-  $("fileCheckStep").onclick = function () {
-    showKeywordMenu($("fileCheckStep"), "文件审查 · 选择关键词来源", function (kw) {
-      createFileStep("filecheck", kw, "");
-    });
-  };
-  $("excelSheet").onchange = function (e) {
-    state.excelSheet = e.target.value;
-    state.rowIndex = 0;
-    state.excelPickedCols = [];   // 换工作表后列布局可能不同，清空已选
-    pushExcelColsToTabs();
-    loadExcelData();
-  };
-  $("excelRow").onchange = function (e) {
-    var n = parseInt(e.target.value, 10);
-    if (!n || n < 1) return;
-    state.rowIndex = n;
-    try { localStorage.setItem("cinside-mini-excel-row", String(n)); } catch (err) {}
-    renderExcel();
-    renderTabs();
-  };
   $("runSteps").onclick = runAllSteps;
   $("clearSteps").onclick = function () {
     if (state.steps.length && !window.confirm("确定清空全部步骤？")) return;
@@ -3955,7 +4422,11 @@
   };
   $("logoBtn").onclick = function () { api.showMain(); };
   $("logoBtn").ondblclick = function () { setMode("collapsed"); };
-  $("edgeCollapse").onclick = function () { setMode("collapsed"); };
+  $("edgeCollapse").onclick = function () {
+  // 窄条模式下点击 = 展开回完整侧边栏；完整侧边栏下点击 = 收起为悬浮球
+  if (document.body.classList.contains("mini-mode")) setMode("strip");
+  else setMode("collapsed");
+};
   $("edgeFlip").onclick = function () {
     if (state.edgeFlipping || state.switching) return;
     var next = document.body.classList.contains("edge-left") ? "right" : "left";
@@ -3996,6 +4467,7 @@
   };
   $("closeBtn").onclick = function () { api.closeDock(); };
   $("collapsed").onclick = function () { setMode("strip"); };
+$("ballExpand").onclick = function (e) { e.stopPropagation(); setMode("mini"); };
   $("toastClose").onclick = hideToast;
   $("headerNameSave").onclick = submitHeaderName;
   $("headerNameCancel").onclick = cancelHeaderName;
@@ -4284,6 +4756,44 @@
   // ---------- 启动 ----------
   if (api.onModePhase) api.onModePhase(onModePhase);
   if (api.onEdge) api.onEdge(applyDockEdge);
+  // Ctrl+Tab 全局快捷键：在悬浮球 / 窄条之间切换（等价于浮球下方水滴按钮）
+  if (api.onToggleMode) api.onToggleMode(function (nextMode) {
+    var target = (nextMode === "mini" || nextMode === "collapsed") ? nextMode : "collapsed";
+    if (state.mode !== target) setMode(target);
+  });
+// Alt+1/2/3/4 全局快捷键：切换到执行页第 N 个子项（网页标签 / Excel 条目）。
+// 执行页显示顺序 = 网页标签在前、Excel 条目在后；N 超出总数时循环。
+if (api.onGotoTab) api.onGotoTab(function (idx) {
+var n = Number(idx) || 1;
+var total = state.tabs.length + state.openWorkbooks.length;
+if (!total) return;
+var i = ((n - 1) % total + total) % total;   // 1-based → 0-based，循环
+if (i < state.tabs.length) {
+var t = state.tabs[i];
+if (t) activateTab(t);
+} else {
+var wb = state.openWorkbooks[i - state.tabs.length];
+if (wb) {
+// 点 Excel 条目：先切成当前数据源，再聚焦 Excel
+if (wb.file) {
+state.excelPath = wb.file;
+state.excelSheet = wb.sheet || "";
+state.excelLiveName = "";
+try { localStorage.setItem("cinside-mini-excel-path", wb.file); } catch (e) {}
+loadExcelData(true);
+} else {
+state.excelLiveName = wb.name || "";
+if (state.excelPath) {
+state.excelPath = "";
+state.excelSheet = "";
+try { localStorage.removeItem("cinside-mini-excel-path"); } catch (e) {}
+}
+}
+renderTabs();
+openExcelFile();
+}
+}
+});
   document.addEventListener("mousemove", syncMouseThrough, true);
   document.addEventListener("mouseleave", function () {
     if (api.setMouseThrough) api.setMouseThrough(true);
@@ -4309,12 +4819,12 @@
     setInterval(function () { api.retrySkillSync().catch(function () {}); }, 8000);
   }
   setInterval(pollMessages, 1000);
-  // 标签页自适应轮询：未连上受控 Chrome 时每 700ms 快查（Chrome 通常 2~4s 就绪），
-  // 连上后放缓到 4s。loadTabs 内部有状态守卫，轮询期间画面保持安静。
+  // 标签页轮询：固定 700ms 快查（原先连上后放慢到 4s，新开/关闭标签要等 4s 才反映到执行页）。
+  // loadTabs 内部有状态守卫，轮询期间画面保持安静。
   (function tabPollLoop() {
     setTimeout(function () {
       Promise.resolve(loadTabs(false)).catch(function () {}).then(tabPollLoop);
-    }, state.chromeConnected && state.tabs.length ? 4000 : 700);
+    }, 700);
   })();
   // 兜底：1.5s 后仍未连上再补拉一次（主进程在 dock 打开 600ms 时已自动拉起）
   setTimeout(function () {

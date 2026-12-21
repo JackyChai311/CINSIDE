@@ -67,7 +67,25 @@ contextBridge.exposeInMainWorld("dockAPI", {
     ipcRenderer.on("mini-excel-active", handler);
     return () => ipcRenderer.removeListener("mini-excel-active", handler);
   },
+  // Excel 进程全部退出：执行页收掉 Excel 条目
+  onExcelClosed: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("mini-excel-closed", handler);
+    return () => ipcRenderer.removeListener("mini-excel-closed", handler);
+  },
   // 桌面「CINSIDEmini」快捷方式：原版用 --cinside-mini，便携版指向原始 exe
   getDesktopShortcut: () => ipcRenderer.invoke("mini-desktop-shortcut", { action: "status" }),
   setDesktopShortcut: (enabled) => ipcRenderer.invoke("mini-desktop-shortcut", { action: enabled ? "create" : "remove" }),
+  // Ctrl+Tab 全局快捷键：主进程通知切换 dock 收起/展开
+  onToggleMode: (callback) => {
+    const handler = (_event, nextMode) => callback(nextMode);
+    ipcRenderer.on("dock-toggle-mode", handler);
+    return () => ipcRenderer.removeListener("dock-toggle-mode", handler);
+  },
+  // Alt+1/2/3/4 全局快捷键：主进程通知切换到执行页第 N 个子项（网页标签/Excel 条目）
+  onGotoTab: (callback) => {
+    const handler = (_event, idx) => callback(idx);
+    ipcRenderer.on("dock-goto-tab", handler);
+    return () => ipcRenderer.removeListener("dock-goto-tab", handler);
+  },
 });

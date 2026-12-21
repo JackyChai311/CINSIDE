@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, BrowserView, ipcMain, shell, Tray, Menu, MenuItem, nativeImage, session, powerSaveBlocker, screen } = require("electron");
+const { app, BrowserWindow, BrowserView, ipcMain, shell, Tray, Menu, MenuItem, nativeImage, session, powerSaveBlocker, screen, globalShortcut } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -5769,17 +5769,19 @@ ipcMain.on("panel-action", (_event, action, payload) => {
 // 独立于主窗口的小条，挂到屏幕边缘；两个按钮「提取源」「操作页」，
 // AI 通过后端体外循环从提取源抓数据并自动填写操作页。
 
-let dockMode = "strip"; // 'strip' | 'picker' | 'collapsed'
+let dockMode = "strip"; // 'strip' | 'picker' | 'collapsed' | 'mini'
 let dockEdge = "right"; // 'left' | 'right'
 const DOCK_STRIP = { w: 240, h: 520 };
 const DOCK_PICKER = { w: 360, h: 520 };
+// 窄条模式：只显示 edgeTabRail（网页图标列），隐藏整个面板
+const DOCK_MINI = { w: 30, h: 520 };
 // 固定舞台：240px 面板 + 18px 外侧收起柄；窗口不随动画逐帧 resize。
 const DOCK_STAGE = { w: 258, h: 520 };
 
 function dockBoundsForMode(mode, edge, keepPos) {
   const { screen } = require("electron");
   let x, y;
-  const size = mode === "picker" ? DOCK_PICKER : DOCK_STAGE;
+  const size = mode === "picker" ? DOCK_PICKER : (mode === "mini" ? DOCK_MINI : DOCK_STAGE);
   if (keepPos && dockWindow && !dockWindow.isDestroyed()) {
     // 形态切换时保持靠边的内侧边缘不动
     const b = dockWindow.getBounds();
@@ -5895,6 +5897,34 @@ function createDockWindow() {
       mainWindow.webContents.send("dock-state", { open: false });
     }
   });
+
+  // === Ctrl+Tab 切换 dock 收起/展开 ===
+  // 注册全局快捷键：Ctrl+Tab 在悬浮球 / 窄条之间切换（等价于浮球下方水滴按钮）。
+  if (forceMini) {
+    const ret = globalShortcut.register("Ctrl+Tab", () => {
+      if (!dockWindow || dockWindow.isDestroyed()) return;
+      // collapsed（浮球）→ mini（窄条），其他 → collapsed（浮球）
+      const nextMode = (dockMode === "collapsed") ? "mini" : "collapsed";
+      try {
+        dockWindow.webContents.send("dock-toggle-mode", nextMode);
+      } catch (_) {}
+    });
+    if (!ret) debugLog("[dock] Ctrl+Tab 全局快捷键注册失败（可能被其他程序占用）");
+
+    // === Alt+1/2/3/4 切换执行页里的子项（网页标签 / Excel 条目）===
+    // 1=第 1 个标签 2=第 2 个 3=第 3 个 4=第 4 个（超出数量时循环）
+    const tabMap = { "Alt+1": 1, "Alt+2": 2, "Alt+3": 3, "Alt+4": 4 };
+    Object.entries(tabMap).forEach(([key, idx]) => {
+      const r = globalShortcut.register(key, () => {
+        if (!dockWindow || dockWindow.isDestroyed()) return;
+        try {
+          dockWindow.webContents.send("dock-goto-tab", idx);
+        } catch (_) {}
+      });
+      if (!r) debugLog(`[dock] ${key} 全局快捷键注册失败（可能被其他程序占用）`);
+    });
+  }
+
   dockWindow.webContents.on("did-finish-load", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("dock-state", { open: true });
@@ -6344,7 +6374,7 @@ ipcMain.handle("mini-focus-dock", () => {
 });
 
 ipcMain.on("dock-set-mode", (event, mode) => {
-  const nextMode = mode === "picker" ? "picker" : (mode === "collapsed" ? "collapsed" : "strip");
+  const nextMode = (mode === "picker" || mode === "collapsed" || mode === "mini") ? mode : "strip";
   if (!dockWindow || dockWindow.isDestroyed()) return;
   const seq = ++dockTransitionSeq;
   dockMode = nextMode;
@@ -6777,6 +6807,7 @@ async function ensureMiniNativeHost() {
   miniNativeHost = child;
   miniNativeChromePid = pid;
   miniNativeBuffer = "";
+  debugLog(`[mini-native] host started chromePid=${pid || 0}`);
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", async (chunk) => {
     miniNativeBuffer += chunk;
@@ -6791,11 +6822,21 @@ async function ensureMiniNativeHost() {
         // 钩子已在常驻进程内取到工作簿信息，无需再启动 PowerShell
         const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : null;
         if (!win) continue;
+        let workbooks = [];
+        try { workbooks = msg.workbooks ? JSON.parse(msg.workbooks) : []; } catch (_) {}
         win.webContents.send("mini-excel-active", {
           file: msg.file || "",
           name: msg.name || "",
           sheet: msg.sheet || "",
+          workbooks: Array.isArray(workbooks) ? workbooks : [],
         });
+        continue;
+      }
+      if (msg.kind === "excel-closed") {
+        // 原生钩子巡检到没有可见的 Excel 窗口（进程退出或只剩后台 EXCEL.EXE）：通知执行页收掉 Excel 条目
+        debugLog("[mini-native] excel-closed → dock");
+        const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : null;
+        if (win) win.webContents.send("mini-excel-closed");
         continue;
       }
       if (msg.kind === "menu-close") {
@@ -6805,7 +6846,7 @@ async function ensureMiniNativeHost() {
         continue;
       }
       if (msg.kind === "excel-menu") {
-        debugLog(`[mini-native] excel-menu received ok=${msg.ok} col=${msg.col} comMs=${msg.comMs}`);
+        debugLog(`[mini-native] excel-menu received ok=${msg.ok} col=${msg.col} comMs=${msg.comMs}${msg.error ? " err=" + msg.error : ""}${msg.selErr ? " selErr=" + msg.selErr : ""}`);
         const win = dockWindow && !dockWindow.isDestroyed() ? dockWindow : null;
         if (!win) { debugLog("[mini-native] excel-menu ignored: no dock window"); continue; }
         const info = {
@@ -6820,11 +6861,15 @@ async function ensureMiniNativeHost() {
         const menu = new Menu();
         const px = Number(msg.x), py = Number(msg.y);
         if (info.ok) {
-          const previousColumn = miniExcelLastColumn && miniExcelLastColumn.col !== info.col &&
-            (!miniExcelLastColumn.sheet || !info.sheet || miniExcelLastColumn.sheet === info.sheet) &&
-            (!miniExcelLastColumn.file || !info.file || miniExcelLastColumn.file === info.file) &&
-            (!miniExcelLastColumn.name || !info.name || miniExcelLastColumn.name === info.name)
-            ? miniExcelLastColumn : null;
+          const previousColumn = miniExcelLastColumn && (
+            // 同一本工作簿：不能是同一列，且要同一工作表；另一本工作簿：任意列都能当「上次右键的列」
+            (!miniExcelLastColumn.file || !info.file || miniExcelLastColumn.file !== info.file)
+              ? true
+              : (miniExcelLastColumn.col !== info.col &&
+                 (!miniExcelLastColumn.sheet || !info.sheet || miniExcelLastColumn.sheet === info.sheet) &&
+                 (!miniExcelLastColumn.name || !info.name || miniExcelLastColumn.name === info.name))
+          ) ? miniExcelLastColumn : null;
+          const prevIsOtherBook = !!(previousColumn && previousColumn.file && info.file && previousColumn.file !== info.file);
           miniExcelLastColumn = { ...info };
           menu.append(new MenuItem({
             label: "Excel 列 " + info.col + (info.colName ? "（" + info.colName + "）" : "") + (info.sheet ? " · " + info.sheet : ""),
@@ -6834,11 +6879,11 @@ async function ensureMiniNativeHost() {
           let sources = { web: [], cols: [] };
           try {
             const r = await win.webContents.executeJavaScript(
-              "({web: (window.__cinsideMiniPickedEls || []), cols: (window.__cinsideMiniExcelCols || [])})"
+              "({web: (window.__cinsideMiniPickedEls || []), cols: (window.__cinsideMiniWorkbookCols || window.__cinsideMiniExcelCols || [])})"
             );
             if (r && typeof r === "object") sources = {
               web: Array.isArray(r.web) ? r.web.slice(0, 30) : [],
-              cols: Array.isArray(r.cols) ? r.cols.slice(0, 30) : [],
+              cols: Array.isArray(r.cols) ? r.cols.slice(0, 80) : [],
             };
           } catch (_) {}
           const basePayload = () => ({
@@ -6870,14 +6915,22 @@ async function ensureMiniNativeHost() {
               }));
             });
           };
+          const wbShort = (c) => String(c.wb || c.file || "").split(/[\\/]/).pop() || "另一工作簿";
+          const isOtherBook = (c) => !!(c.file && info.file && c.file !== info.file);
           const addColumnItems = (submenu, action) => {
-            const others = sources.cols.filter((c) => c.col && c.col !== info.col);
+            const others = sources.cols.filter((c) => c.col && (isOtherBook(c) || c.col !== info.col));
             if (!others.length) {
               submenu.append(new MenuItem({ label: "还没有其他可用列", enabled: false }));
               return;
             }
             others.forEach((c) => {
-              submenu.append(new MenuItem({ label: colLabel(c), click: send(action, { targetCol: c }) }));
+              const label = colLabel(c) + (isOtherBook(c) ? "（" + wbShort(c) + "）" : "");
+              submenu.append(new MenuItem({
+                label,
+                click: send(action, {
+                  targetCol: { col: c.col, name: c.name || "", file: c.file || "", sheet: c.sheet || "" },
+                }),
+              }));
             });
           };
 
@@ -6892,9 +6945,16 @@ async function ensureMiniNativeHost() {
           // 审查：当前列可与另一 Excel 列对比，也可与之前选中的网页元素对比。
           const checkMenu = new Menu();
           if (previousColumn) {
+            const prevBookTag = prevIsOtherBook
+              ? "（" + (String(previousColumn.name || previousColumn.file || "").split(/[\\/]/).pop()) + "）" : "";
             checkMenu.append(new MenuItem({
-              label: "与上次右键的列 " + previousColumn.col + (previousColumn.colName ? " · " + previousColumn.colName : "") + " 对比",
-              click: send("check-excel", { targetCol: { col: previousColumn.col, name: previousColumn.colName || "" } }),
+              label: "与上次右键的列 " + previousColumn.col + (previousColumn.colName ? " · " + previousColumn.colName : "") + prevBookTag + " 对比",
+              click: send("check-excel", {
+                targetCol: {
+                  col: previousColumn.col, name: previousColumn.colName || "",
+                  file: previousColumn.file || "", sheet: previousColumn.sheet || "",
+                },
+              }),
             }));
             checkMenu.append(new MenuItem({ type: "separator" }));
           }
@@ -7033,10 +7093,10 @@ ipcMain.handle("mini-native-type", async (_event, payload) => {
 // 与后端 openpyxl 的区别：未保存的新工作簿也能用，且写入立即显示在 Excel 里。
 ipcMain.handle("mini-excel-com", async (_event, payload) => {
   const op = String(payload?.op || "");
-  if (!["read", "write", "data"].includes(op)) return { ok: false, error: "未知 Excel 操作" };
+  if (!["read", "write", "data", "mark"].includes(op)) return { ok: false, error: "未知 Excel 操作" };
   const ready = await ensureMiniNativeHost();
   if (!ready.ok) return ready;
-  const cmd = op === "read" ? "excel-read" : op === "write" ? "excel-write" : "excel-data";
+  const cmd = op === "read" ? "excel-read" : op === "write" ? "excel-write" : op === "mark" ? "excel-mark" : "excel-data";
   try {
     return await sendMiniNativeCommand({
       cmd,
@@ -7045,6 +7105,8 @@ ipcMain.handle("mini-excel-com", async (_event, payload) => {
       col: String(payload?.col || ""),
       row: Math.round(Number(payload?.row) || 0),
       value: payload?.value == null ? "" : String(payload.value),
+      color: String(payload?.color || ""),
+      font: String(payload?.font || ""),
       limit: Math.round(Number(payload?.limit) || 300),
     }, 20000);
   } catch (e) {
